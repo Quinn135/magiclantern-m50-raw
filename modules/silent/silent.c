@@ -44,6 +44,16 @@ extern WEAK_FUNC(ret_0) int GetBatteryDrainRate();
 //~ #define FEATURE_SILENT_PIC_RAW
 
 static CONFIG_INT( "silent.pic", silent_pic_enabled, 0 );
+/* M50 fork (2026-12-02): no lossless.o of its own. mlv_lite links the only copy (with the M50 CRX
+ * backend); two copies would be "defined twice" in the shared module link and could stop every
+ * module from loading. Weak: mlv_lite's real functions win when it is loaded. */
+extern WEAK_FUNC(ret_0) int lossless_init();
+extern WEAK_FUNC(ret_0) int lossless_compress_raw(struct raw_info * raw_info, struct memSuite * output_memsuite);
+
+/* M50 (2026-12-02): the intervalometer is not in this build; weak, so the module still links */
+extern WEAK_FUNC(ret_0) int get_interval_count();
+extern WEAK_FUNC(ret_0) int get_interval_time();
+
 static CONFIG_INT( "silent.pic.mode", silent_pic_mode, 0 );
 static CONFIG_INT( "silent.pic.slitscan.mode", silent_pic_slitscan_mode, 0 );
 static CONFIG_INT( "silent.pic.fullres.trigger", silent_pic_fullres_trigger_mode, 0 );
@@ -1868,7 +1878,9 @@ static unsigned int silent_init()
         long_exposure_fix_enabled = 1;
     }
 
-    if (!lossless_init())
+    /* M50: mlv_lite owns the CRX encoder (its own lossless.c copy and 9.5 MB input buffer); a second
+     * backend here would take another buffer and fight over the engine. Uncompressed DNG only. */
+    if (is_camera("M50", "*") || !lossless_init())
     {
         /* lossless DNG not available; hide from menu */
         silent_menu[0].children[3].max = 1;

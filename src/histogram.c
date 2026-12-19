@@ -24,7 +24,11 @@ extern int FAST get_y_skip_offset_for_overlays();
 extern int nondigic_zoom_overlay_enabled();
 
 
+#ifdef CONFIG_M50
+CONFIG_INT( "hist.draw", hist_draw,  0 );   /* new on this port: opt in from the Overlay menu */
+#else
 CONFIG_INT( "hist.draw", hist_draw,  1 );
+#endif
 #ifdef FEATURE_RAW_HISTOGRAM
 CONFIG_INT( "hist.type", hist_type,  2 );
 #else

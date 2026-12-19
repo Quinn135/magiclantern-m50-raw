@@ -1540,6 +1540,118 @@ static void cmosl_task()
     rawdump_running = 0;
 }
 
+/* READ-ONLY "ISO register finder" (2026-11-29): FrameData ISO overrides did not change the RAW
+ * exposure, so the analog gain must reach the sensor another way. For 60 s, every 100 ms,
+ * snapshot the CMOS list block (P .. P+0x3800), the ImgSeq struct 0xef24, the VD struct
+ * 0xa3594, the ctrl struct 0x123c8 and FrameData; log each word that changes, with FrameData[0]
+ * (Canon's ISO code) as the marker. The user steps Canon's ISO 100 -> 3200 meanwhile.
+ * Words that change all the time (counters) are muted after 12 changes. Output is buffered in
+ * RAM and written once at the end: ML/LOGS/ISOFIND.TXT. Nothing is written to the camera. */
+struct isof_region { const char *name; uint32_t base; int words; };
+#define ISOF_MAX_WORDS 4096
+static uint32_t *isof_prev = 0;
+static uint8_t *isof_count = 0;
+static char *isof_log = 0;
+static int isof_len = 0;
+#define ISOF_LOG_SIZE (64 * 1024)
+
+#define isof_printf(...) do { \
+    if (isof_log && isof_len < ISOF_LOG_SIZE - 200) \
+        isof_len += snprintf(isof_log + isof_len, ISOF_LOG_SIZE - isof_len, __VA_ARGS__); \
+} while (0)
+
+static void isof_task()
+{
+    msleep(2000);
+    isof_prev  = malloc(ISOF_MAX_WORDS * 4);
+    isof_count = malloc(ISOF_MAX_WORDS);
+    isof_log   = malloc(ISOF_LOG_SIZE);
+    if (!isof_prev || !isof_count || !isof_log)
+    {
+        NotifyBox(4000, "ISO finder: out of memory");
+        goto out;
+    }
+    isof_len = 0;
+    memset(isof_count, 0, ISOF_MAX_WORDS);
+
+    uint32_t P = *(volatile uint32_t *) (0xeedc + 0x18);
+    uint32_t fdp = *(volatile uint32_t *) (0x7180 + 0x40);
+    if (P < 0x1000 || P >= 0x60000000) P = 0;
+    if (fdp < 0x1000 || fdp >= 0x40000000 || (fdp & 1)) fdp = 0;
+    struct isof_region reg[] = {
+        { "cmos", P,       P ? 0x3800 / 4 : 0 },
+        { "ef24", 0xef24,  0x100 / 4 },
+        { "vd",   0xa3594, 0x100 / 4 },
+        { "ctrl", 0x123c8, 0x100 / 4 },
+        { "fd",   fdp,     fdp ? 0x20 / 4 : 0 },
+    };
+    int nreg = COUNT(reg);
+
+    isof_printf("=== ISO finder: movie=%d SensorMode=%d P=%x FrameData=%x zoom x%d\n",
+                is_movie_mode(), *(volatile uint32_t *) (0xef24 + 8), P, fdp, lv_dispsize);
+
+    /* first snapshot */
+    int k = 0;
+    for (int r = 0; r < nreg; r++)
+        for (int i = 0; i < reg[r].words && k < ISOF_MAX_WORDS; i++, k++)
+            isof_prev[k] = ((volatile uint32_t *) reg[r].base)[i];
+
+    NotifyBox(5000, "ISO finder: step Canon ISO 100..3200 now (60 s)");
+    int t0 = get_ms_clock();
+    int last_iso = fdp ? ((volatile uint16_t *) fdp)[0] : -1;
+    isof_printf("t=0 ISO code (fd[0]) %x\n", last_iso);
+    while (get_ms_clock() - t0 < 60000)
+    {
+        msleep(100);
+        if (!lv) continue;
+        int iso = fdp ? ((volatile uint16_t *) fdp)[0] : -1;
+        if (iso != last_iso)
+        {
+            isof_printf("t=%d ---- ISO code (fd[0]) %x -> %x\n", get_ms_clock() - t0, last_iso, iso);
+            last_iso = iso;
+        }
+        k = 0;
+        for (int r = 0; r < nreg; r++)
+            for (int i = 0; i < reg[r].words && k < ISOF_MAX_WORDS; i++, k++)
+            {
+                uint32_t v = ((volatile uint32_t *) reg[r].base)[i];
+                if (v == isof_prev[k]) continue;
+                if (isof_count[k] < 255) isof_count[k]++;
+                if (isof_count[k] <= 12)
+                {
+                    if (r == 0 && (isof_prev[k] >> 22) == (v >> 22) && v != 0xffffffff)
+                        isof_printf("t=%d %s+%x (CMOS reg %02x): %x -> %x\n", get_ms_clock() - t0,
+                                    reg[r].name, i * 4, v >> 22, isof_prev[k] & 0x3fffff, v & 0x3fffff);
+                    else
+                        isof_printf("t=%d %s+%x: %x -> %x%s\n", get_ms_clock() - t0, reg[r].name, i * 4,
+                                    isof_prev[k], v, isof_count[k] == 12 ? " (muted: changes too often)" : "");
+                }
+                isof_prev[k] = v;
+            }
+    }
+    isof_printf("=== done\n");
+
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/ISOFIND.TXT");
+    if (f)
+    {
+        FIO_WriteFile(f, isof_log, isof_len);
+        FIO_CloseFile(f);
+    }
+    NotifyBox(5000, "ISO finder: done. ML/LOGS/ISOFIND.TXT");
+out:
+    if (isof_prev)  { free(isof_prev);  isof_prev = 0; }
+    if (isof_count) { free(isof_count); isof_count = 0; }
+    if (isof_log)   { free(isof_log);   isof_log = 0; }
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(isof_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("isof_task", 0x1e, 0x2000, isof_task, 0);
+}
+
 static MENU_SELECT_FUNC(cmosl_start)
 {
     if (rawdump_running) return;
@@ -1625,7 +1737,7 @@ static void cmos24_task()
             msleep(60);
         }
         my_fprintf(f, "phase %d accum=%d sent29=%x fps=%d top=%d bottom=%d\n", p, accum[p],
-                   (p >= 1 && p <= 3) ? 0x618 - accum[p] + 9 : (p == 4 ? o29 : 0),
+                   (p >= 1 && p <= 3) ? (uint32_t)(0x618 - accum[p] + 9) : (p == 4 ? o29 : 0),
                    lv_vsync_fps_x1000(), top / 3, bottom / 3);
     }
     raw_lv_release();
@@ -5496,8 +5608,1663 @@ static MENU_SELECT_FUNC(crxv_start)
     task_create("crxv_task", 0x1e, 0x4000, crxv_task, 0);
 }
 
+
+/* session 12 (2026-11-29): OPEN GATE 3x3 in PHOTO LV (SensorMode 7). Photo LV reads 1 row in 5
+ * (2096x838); movie FHD reads 1 row in 3 but only a 16:9 band and, in movie mode, the CRX encoder
+ * is busy (no lossless). Goal: photo LV with movie's 3x3 skip over the full 3:2 window, so
+ * mlv_lite records ~2008x1340 12-bit lossless (~42 MB/s).
+ * Everything goes through Canon itself at the next LV path setup (sending lists by PIO while LV
+ * streams hung, W2F run): RAM vsync list of mode 4 (photo) <- mode 3 (movie FHD, 3x3 skip), accum
+ * mode 4 reg 93 = 0x2a5 ((1340+14)/2, Canon's own 3x3 config C2; 68 is already the full window
+ * e7f5), SM7 TG a4/b8 = 0x2ae (1372 lines) and front-end 0x55b (1370 + 1) in both the RAM copy (Q)
+ * and the ROM list (MMU), capture table mode 0 height 838 -> 1370 (MMU). Same values as the
+ * session 10/11 movie runs; offsets Q+0x145c / 0x1498 / 0x5740 follow the ROM mirror at
+ * 0xe19e4b9c (the SM6 ones match the verified Q+0x1240 / 0x5450). */
+/* 2026-12-01 (run 4): rows chosen in the menu. 1164 = an exact copy of Canon's movie FHD 3x3
+ * numbers (SM6) in photo LV; 1370 = the full 3:2 sensor. The others follow Canon's own pattern:
+ * TG a4/b8 = rows/2 + 1 (838 -> 0x1a4, 1164 -> 0x247), front-end = rows + 1, accum 93 = (rows-20)/2
+ * (838 -> 0x199, 1164 -> 0x23c). */
+static int ogp_rows_sel = 0;
+#define OGP_H        (ogp_rows_sel ? 1370 : 1164)
+#define OGP_TG       (OGP_H / 2 + 1)
+#define OGP_FE       (OGP_H + 1)
+#define OGP_A93      ((OGP_H - 20) / 2)
+#define OGP_ROM_A4   0xe19e5ff8
+#define OGP_ROM_B8   0xe19e6034
+#define OGP_ROM_FE   0xe19ea2dc
+#define OGP_ROM_CAPH 0xe0f7cdac
+static int ogp_armed = 0;
+static uint32_t ogp_m4_saved[96];
+static int ogp_m4_n = 0;
+static volatile uint32_t *ogp_a93 = 0;
+static uint32_t ogp_a93_old = 0;
+static uint32_t ogp_q_old[3];
+static volatile uint32_t *ogp_a4l = 0;   /* photo accum list: saved whole, restored on DISARM */
+static uint32_t ogp_a4_saved[28];
+static int ogp_a4_n = 0;
+
+static void ogp_log(const char *line) { og3_log(line); }
+static int ogp_go_running = 0;
+static void ogp_watch_task();
+
+static int ogp_list_len(volatile uint32_t *l, int max)
+{
+    for (int i = 0; i < max; i++) if (l[i] == 0xffffffff) return i;
+    return -1;
+}
+static uint32_t ogp_list_get(volatile uint32_t *l, int n, uint32_t reg)
+{
+    for (int i = 0; i < n; i++) if ((l[i] >> 22) == reg) return l[i] & 0x3fffff;
+    return 0xffffffff;
+}
+
+/* sensor setup lists in ROM (442 CMOS words each, same register order): photo LV 1-in-5 and
+ * Canon's 3x3 full-window one; the photo one's RAM copy is at Q - OGP_INIT_RAM_OFS */
+#define OGP_INIT_N        442
+#define OGP_INIT_PHOTO_ROM 0xe19e28c4
+#define OGP_INIT3_ROM      0xe19e1acc
+#define OGP_INIT_RAM_OFS   (0x4b9c - 0x28c4)
+static int ogp_ci_idx[64]; static uint32_t ogp_ci_old[64]; static int ogp_ci_n = 0;
+
+/* the RAM setup list must be exactly Canon's photo one, and the 3x3 one must line up with it */
+static int ogp_init_ok(uint32_t Q)
+{
+    volatile uint32_t *ci = (volatile uint32_t *) (Q - OGP_INIT_RAM_OFS);
+    const uint32_t *p = (const uint32_t *) OGP_INIT_PHOTO_ROM, *b3 = (const uint32_t *) OGP_INIT3_ROM;
+    if (ci[OGP_INIT_N] != 0xffffffff || p[OGP_INIT_N] != 0xffffffff || b3[OGP_INIT_N] != 0xffffffff) return 0;
+    for (int k = 0; k < OGP_INIT_N; k++)
+        if (ci[k] != p[k] || (b3[k] >> 22) != (p[k] >> 22)) return 0;
+    return 1;
+}
+
+static void ogp_task()
+{
+    char buf[240];
+    msleep(1000);
+    uint32_t P = *(volatile uint32_t *) (0xeedc + 0x18);
+    uint32_t Q = *(volatile uint32_t *) (0xeedc + 0x1c);
+    uint32_t smode = *(volatile uint32_t *) (0xef24 + 8);
+    int pok = P > 0x1000 && P < 0x60000000, qok = Q > 0x1000 && Q < 0x60000000;
+    /* send log 2026-12-01: the vsync list index is SensorMode - 6, not the accum mapping: photo
+     * (SM7) sends P + 0x2314 + 1 * 0x180, movie FHD 3x3 (SM6) is index 0. Runs 1-3 edited lists
+     * 3 and 4, which photo never sends (and the setup list in the word order it doesn't DMA):
+     * that is why they all gave the same 838-row frames. Names kept: m3 = source (movie 3x3),
+     * m4 = target (photo). */
+    volatile uint32_t *m3 = pok ? (volatile uint32_t *) (P + 0 * 0x180 + 0x2314) : 0;
+    volatile uint32_t *m4 = pok ? (volatile uint32_t *) (P + 1 * 0x180 + 0x2314) : 0;
+    volatile uint32_t *a4l = pok ? (volatile uint32_t *) (P + 4 * 0x6c + 0x2f14) : 0;
+    int n3 = m3 ? ogp_list_len(m3, 96) : -1, n4 = m4 ? ogp_list_len(m4, 96) : -1, na = a4l ? ogp_list_len(a4l, 27) : -1;
+    volatile uint32_t *q = (volatile uint32_t *) Q;
+    snprintf(buf, sizeof(buf), "=== OGP ARM (photo 3x3) movie=%d lv=%d SensorMode=%d P=%x Q=%x n3=%d n4=%d na=%d raw %dx%d armed=%d",
+             is_movie_mode(), lv, smode, P, Q, n3, n4, na, raw_info.width, raw_info.height, ogp_armed);
+    ogp_log(buf);
+    if (n3 > 0 && n4 > 0 && na > 0)
+    {
+        snprintf(buf, sizeof(buf), "lists: m3 64=%x 65=%x  m4 64=%x 65=%x  accum4 68=%x 93=%x  Q tg %x=%x %x=%x fe %x=%x  ROM a4 %x b8 %x fe %x caph %x",
+                 ogp_list_get(m3, n3, 0x64), ogp_list_get(m3, n3, 0x65), ogp_list_get(m4, n4, 0x64), ogp_list_get(m4, n4, 0x65),
+                 ogp_list_get(a4l, na, 0x68), ogp_list_get(a4l, na, 0x93),
+                 qok ? q[0x1458 / 4] : 0, qok ? q[0x145c / 4] : 0, qok ? q[0x1494 / 4] : 0, qok ? q[0x1498 / 4] : 0,
+                 qok ? q[0x573c / 4] : 0, qok ? q[0x5740 / 4] : 0,
+                 MEM(OGP_ROM_A4), MEM(OGP_ROM_B8), MEM(OGP_ROM_FE), MEM(OGP_ROM_CAPH));
+        ogp_log(buf);
+        /* full accum lists of FHD 3x3 (mode 3, 1164 rows) and photo (mode 4, 838 rows): which entry sets the line count? */
+        volatile uint32_t *a3l = (volatile uint32_t *) (P + 3 * 0x6c + 0x2f14);
+        int na3 = ogp_list_len(a3l, 27);
+        for (int L = 0; L < 2; L++)
+        {
+            volatile uint32_t *l = L ? a4l : a3l;
+            int nn = L ? na : na3;
+            int len = snprintf(buf, sizeof(buf), "accum m%d:", L ? 4 : 3);
+            for (int k = 0; k < nn && len < (int) sizeof(buf) - 12; k++)
+                len += snprintf(buf + len, sizeof(buf) - len, " %x=%x", l[k] >> 22, l[k] & 0x3fffff);
+            ogp_log(buf);
+        }
+    }
+    /* every value must be exactly Canon's (ROM dump + og33 runs), or nothing is touched */
+    if (ogp_armed || is_movie_mode() || !lv || smode != 7 || !qok || n3 <= 0 || n4 <= 0 || na <= 0 || n3 + 1 > 96
+        || ogp_list_get(m4, n4, 0x64) != 0x222203 || ogp_list_get(m4, n4, 0x65) != 0x202502
+        || ogp_list_get(m3, n3, 0x64) != 0x222202 || ogp_list_get(m3, n3, 0x65) != 0x101301 || n3 != n4
+        || ogp_list_get(a4l, na, 0x68) != 0xe7f5 || ogp_list_get(a4l, na, 0x93) != 0x199
+        || q[0x1458 / 4] != 0xD04061A4 || q[0x145c / 4] != 0x1a4 || q[0x1494 / 4] != 0xD04061B8 || q[0x1498 / 4] != 0x1a4
+        || q[0x573c / 4] != 0xD041224C || q[0x5740 / 4] != 0x347 || !ogp_init_ok(Q))
+    {
+        ogp_log("arm abort: need photo mode M in LiveView (SensorMode 7), not armed, all lists/tables Canon's; nothing changed");
+        NotifyBox(6000, "OG 3x3: abort, nothing changed. ML/LOGS/OG3.TXT");
+        rawdump_running = 0;
+        return;
+    }
+    /* 2026-12-01: Canon copies the whole ROM block 0xe19e0000.. to RAM (Q - 0x4b9c) at boot and
+     * reads only that copy: the earlier ROM patches here (TG a4/b8, front-end) never mattered; the
+     * Q (RAM) writes below are the same entries. No ROM page is used any more (ML ISO can stay on).
+     * New: the sensor SETUP list sent by DMA at LV start (photo: ROM 0xe19e28c4 = RAM Q - 0x22d8,
+     * 442 words) gets the values of Canon's own 3x3 full-window setup list (ROM 0xe19e1acc), all 51
+     * differing registers except gain (0x2d). Never sent before: 0x41..0x46 (row window?) and
+     * 0xe2..0xe5. Run 2026-11-30 (M30-2036): rows were read 1 in 3 already, but frames still had
+     * ~838 rows + ~28 blank (two frames per 1370-row capture). */
+    ogp_log("step 1: (setup list left alone: the patched copy was never sent)");
+    snprintf(buf, sizeof(buf), "step 2 (run 4, %d rows): vsync list 1 (photo) <- list 0 (movie 3x3) except 2d/50/9d, accum 93 %x, TG %x, FE %x",
+             OGP_H, OGP_A93, OGP_TG, OGP_FE);
+    ogp_log(buf);
+    ogp_m4_n = n4;
+    for (int i = 0; i <= n4; i++) ogp_m4_saved[i] = m4[i];
+    for (int i = 0; i < n3; i++)
+    {
+        uint32_t rg = m3[i] >> 22;
+        if ((m4[i] >> 22) != rg) continue;                   /* same register order, checked */
+        if (rg == 0x2d || rg == 0x50 || rg == 0x9d) continue;
+        m4[i] = m3[i];
+    }
+    ogp_a4l = a4l; ogp_a4_n = MIN(na, 27);
+    for (int i = 0; i <= ogp_a4_n; i++) ogp_a4_saved[i] = a4l[i];     /* incl. the 0xffffffff end */
+    for (int i = 0; i < na; i++) if ((a4l[i] >> 22) == 0x93) { ogp_a93 = &a4l[i]; ogp_a93_old = a4l[i]; }
+    if (ogp_a93) *ogp_a93 = CMOS_W(0x93, OGP_A93);
+    /* accum 0x68 looks like the vertical readout window (start / 2 << 12 | end / 2): photo 0xe7f5 =
+     * full height, movie FHD 0x5c756 = its 16:9 band. 1164 rows = exact movie copy: its window too.
+     * 1370 rows keeps photo's full window. */
+    if (!ogp_rows_sel)
+        for (int i = 0; i < na; i++) if ((a4l[i] >> 22) == 0x68) a4l[i] = CMOS_W(0x68, 0x5c756);
+    /* run 3 (2026-11-29) also copied accum 2d/33..37 from mode 3: frames still ~838 lines,
+     * colours broken (green). Those entries are the read/binning pattern, not the line count. */
+    ogp_q_old[0] = q[0x145c / 4]; ogp_q_old[1] = q[0x1498 / 4]; ogp_q_old[2] = q[0x5740 / 4];
+    q[0x145c / 4] = OGP_TG; q[0x1498 / 4] = OGP_TG; q[0x5740 / 4] = OGP_FE;
+    ogp_armed = 1;
+    snprintf(buf, sizeof(buf), "ARMED: m4 64=%x 65=%x, accum 93=%x, Q tg %x/%x fe %x. Now leave LV and come back (Playback, or dial away from M and back).",
+             ogp_list_get(m4, ogp_list_len(m4, 96), 0x64), ogp_list_get(m4, ogp_list_len(m4, 96), 0x65),
+             ogp_a93 ? (unsigned)(*ogp_a93 & 0x3fffff) : 0, q[0x145c / 4], q[0x1498 / 4], q[0x5740 / 4]);
+    ogp_log(buf);
+    NotifyBox(8000, "OG 3x3 ARMED. Now press Playback, then half-press to come back.");
+    rawdump_running = 0;
+    if (!ogp_go_running) task_create("ogp_watch", 0x1e, 0x2000, ogp_watch_task, 0);
+}
+
+static void ogp_disarm_task()
+{
+    char buf[160];
+    msleep(500);
+    uint32_t P = *(volatile uint32_t *) (0xeedc + 0x18);
+    uint32_t Q = *(volatile uint32_t *) (0xeedc + 0x1c);
+    if (ogp_armed && P > 0x1000 && P < 0x60000000)
+    {
+        volatile uint32_t *m4 = (volatile uint32_t *) (P + 1 * 0x180 + 0x2314);
+        for (int i = 0; i <= ogp_m4_n; i++) m4[i] = ogp_m4_saved[i];
+        if (ogp_a93) *ogp_a93 = ogp_a93_old;
+        if (ogp_a4l) for (int i = 0; i <= ogp_a4_n && i < 28; i++) ogp_a4l[i] = ogp_a4_saved[i];
+        if (Q > 0x1000 && Q < 0x60000000)
+        {
+            volatile uint32_t *ci = (volatile uint32_t *) (Q - OGP_INIT_RAM_OFS);
+            for (int i = 0; i < ogp_ci_n; i++) ci[ogp_ci_idx[i]] = ogp_ci_old[i];
+            ogp_ci_n = 0;
+            volatile uint32_t *q = (volatile uint32_t *) Q;
+            q[0x145c / 4] = ogp_q_old[0]; q[0x1498 / 4] = ogp_q_old[1]; q[0x5740 / 4] = ogp_q_old[2];
+        }
+    }
+    uint32_t addrs[3] = { OGP_ROM_A4, OGP_ROM_B8, OGP_ROM_FE };
+    uint32_t news[3] = { OGP_TG, OGP_TG, OGP_FE };
+    for (int i = 0; i < 3; i++) if (MEM(addrs[i]) == news[i]) unpatch_memory(addrs[i]);
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    if (M[7] == OGP_H) M[7] = 838;
+    ogp_armed = 0;
+    snprintf(buf, sizeof(buf), "OGP DISARMED: ROM a4 %x b8 %x fe %x caph %d. Leave LV and come back.",
+             MEM(OGP_ROM_A4), MEM(OGP_ROM_B8), MEM(OGP_ROM_FE), MEM(OGP_ROM_CAPH));
+    ogp_log(buf);
+    NotifyBox(6000, "OG 3x3 disarmed. Leave LV and come back (or reboot)");
+    rawdump_running = 0;
+}
+
+/* step 2, after the LV restart (2026-11-29 run 1: vsync list -> 3x3 worked, capture 1370 worked,
+ * but each frame still ended after ~840 rows = 2 x SM7 TG b8 0x1a4, so frames stacked: the
+ * TG list patches (ROM + Q) did not reach the TG). Now: measure the frame length, write TG b8
+ * live + the TG confirm (session 10 probe), measure again, and put everything back if LV raw
+ * stops changing. Logged to OG3.TXT. */
+static int ogp_frame_len(uint32_t buf, int from, int maxrows)
+{
+    /* first run of 8 rows as dark as the top OB rows = start of the next frame's OB */
+    int ob = ((int) og3_rowavg(buf, 8) + (int) og3_rowavg(buf, 16) + (int) og3_rowavg(buf, 24)) / 3;
+    for (int r = from; r + 8 < maxrows; r++)
+    {
+        int ok = 1;
+        for (int k = 0; k < 8 && ok; k++)
+        {
+            int v = (int) og3_rowavg(buf, r + k);
+            if (v < ob - 1 || v > ob + 1) ok = 0;
+        }
+        if (ok) return r;
+    }
+    return -1;
+}
+
+static void ogp_go_work()
+{
+    char buf[220];
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    uint32_t smode = *(volatile uint32_t *) (0xef24 + 8);
+    raw_lv_request();
+    msleep(600);
+    uint32_t bufa = M[0x58 / 4];
+    snprintf(buf, sizeof(buf), "=== OGP GO armed=%d lv=%d SensorMode=%d Mem1 w/h %d/%d buf %x port3 %08x fe %x tg b8 %x a4 %x",
+             ogp_armed, lv, smode, M[6], M[7], bufa, MEM(0xD0420250), MEM(OG3_FE_VSIZE), MEM(OG3_TG_B8_REG), MEM(0xD04061A4));
+    ogp_log(buf);
+    {
+        /* did the RAM patches survive the LV restart? */
+        uint32_t P = *(volatile uint32_t *) (0xeedc + 0x18);
+        uint32_t Q = *(volatile uint32_t *) (0xeedc + 0x1c);
+        if (P > 0x1000 && P < 0x60000000 && Q > 0x1000 && Q < 0x60000000)
+        {
+            volatile uint32_t *m4 = (volatile uint32_t *) (P + 4 * 0x180 + 0x2314);
+            volatile uint32_t *a4l = (volatile uint32_t *) (P + 4 * 0x6c + 0x2f14);
+            volatile uint32_t *q = (volatile uint32_t *) Q;
+            int n4 = ogp_list_len(m4, 96), na = ogp_list_len(a4l, 27);
+            snprintf(buf, sizeof(buf), "after LV restart: m4 64=%x 65=%x accum4 93=%x Q tg %x/%x fe %x ROM a4 %x b8 %x fe %x",
+                     ogp_list_get(m4, n4, 0x64), ogp_list_get(m4, n4, 0x65), ogp_list_get(a4l, na, 0x93),
+                     q[0x145c / 4], q[0x1498 / 4], q[0x5740 / 4], MEM(OGP_ROM_A4), MEM(OGP_ROM_B8), MEM(OGP_ROM_FE));
+            ogp_log(buf);
+        }
+    }
+    if (!ogp_armed || !lv || is_movie_mode() || smode != 7 || M[6] != 2096 || (M[7] != 838 && M[7] != OGP_H)
+        || bufa < 0x1000 || bufa >= 0x80000000)
+    {
+        raw_lv_release();
+        ogp_log("go abort: need ARM, then a LV restart, photo LV (Mem1 2096/838); nothing changed");
+        NotifyBox(6000, "OG 3x3: not ready, nothing changed. ML/LOGS/OG3.TXT");
+        return;
+    }
+    M[7] = OGP_H;
+    msleep(500);
+    uint32_t r1 = og3_rowsig(bufa, 400); msleep(200); uint32_t r2 = og3_rowsig(bufa, 400);
+    int L1 = ogp_frame_len(bufa, 600, OGP_H);
+    for (int part = 0; part < 2; part++)
+    {
+        int len = snprintf(buf, sizeof(buf), "rows %d..:", part * 700);
+        for (int r = part * 700; r < MIN(OGP_H, part * 700 + 700) && len < (int) sizeof(buf) - 6; r += 25)
+            len += snprintf(buf + len, sizeof(buf) - len, " %d", og3_rowavg(bufa, r));
+        ogp_log(buf);
+    }
+    snprintf(buf, sizeof(buf), "capture %d rows: LV changing=%d, frame ends at row %d, port3 %08x", OGP_H, r1 != r2, L1, MEM(0xD0420250));
+    ogp_log(buf);
+    if (r1 == r2)
+    {
+        M[7] = 838;
+        raw_lv_release();
+        ogp_log("go: LV raw stopped with 1370 rows -> back to 838");
+        NotifyBox(6000, "OG 3x3: LV stalled, put back. ML/LOGS/OG3.TXT");
+        return;
+    }
+    uint32_t b80 = MEM(OG3_TG_B8_REG);
+    MEM(OG3_TG_B8_REG) = OGP_TG;
+    MEM(0xD0406190) = 1;             /* TG confirm, as the 24p timer B writes */
+    msleep(500);
+    r1 = og3_rowsig(bufa, 400); msleep(200); r2 = og3_rowsig(bufa, 400);
+    int L2 = (r1 != r2) ? ogp_frame_len(bufa, 600, OGP_H) : -2;
+    snprintf(buf, sizeof(buf), "TG b8 %x -> %x + confirm: LV changing=%d, frame ends at row %d, b8 reads %x, fps %d",
+             b80, OGP_TG, r1 != r2, L2, MEM(OG3_TG_B8_REG), lv_vsync_fps_x1000());
+    ogp_log(buf);
+    if (r1 == r2)
+    {
+        MEM(OG3_TG_B8_REG) = b80; MEM(0xD0406190) = 1;
+        M[7] = 838;
+        raw_lv_release();
+        ogp_log("go: LV raw stopped after TG b8 -> b8 and capture back");
+        NotifyBox(6000, "OG 3x3: LV stalled, put back. ML/LOGS/OG3.TXT");
+        return;
+    }
+    raw_lv_release();
+    if (L2 < 0 || L2 > 1200)
+        NotifyBox(8000, "OG 3x3 ON: frames look full height. Record a few seconds.");
+    else
+        NotifyBox(8000, "OG 3x3: frames still end at row %d (want ~1370). Record 3 s anyway, bring the card.", L2);
+}
+
+static void ogp_go_task()
+{
+    ogp_go_work();
+    rawdump_running = 0;
+}
+
+/* after ARM: wait for the LV restart, then run GO by itself (no second menu step) */
+static void ogp_watch_task()
+{
+    ogp_go_running = 1;
+    int saw_off = 0;
+    for (int t = 0; t < 1200 && ogp_armed; t++)      /* up to 2 minutes */
+    {
+        msleep(100);
+        if (!lv) saw_off = 1;
+        if (saw_off && lv)
+        {
+            msleep(2000);                          /* let Canon finish the path setup */
+            if (lv && !rawdump_running)
+            {
+                rawdump_running = 1;
+                ogp_go_work();
+                rawdump_running = 0;
+            }
+            break;
+        }
+    }
+    ogp_go_running = 0;
+}
+
+static MENU_SELECT_FUNC(ogp_go_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("ogp_go_task", 0x1e, 0x2000, ogp_go_task, 0);
+}
+
+/* called by mlv_lite's Quick setup "Open Gate 3x3 (TEST)" */
+int rawdump_ogp_arm()
+{
+    if (rawdump_running || ogp_armed) return ogp_armed;
+    rawdump_running = 1;
+    task_create("ogp_task", 0x1e, 0x2000, ogp_task, 0);
+    return 1;
+}
+
+static MENU_SELECT_FUNC(ogp_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("ogp_task", 0x1e, 0x2000, ogp_task, 0);
+}
+
+static MENU_SELECT_FUNC(ogp_disarm_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("ogp_disarm_task", 0x1e, 0x2000, ogp_disarm_task, 0);
+}
+
+
+/* 5x framing (2026-11-29): in x5 Canon shows only part of the 4288x1202 raw band and mlv_lite
+ * records the middle of the band, so the recording is off from what the screen shows.
+ * One snapshot of both at the same moment lets the PC find where Canon's view sits in the band:
+ * ML/LOGS/X5YUV.BIN (LV YUV422, header w/h/pitch) and ML/LOGS/X5RAW.BIN (raw band, 14-bit packed,
+ * header w/h/pitch), plus X5SNAP.TXT. Read only for Canon; files go to the card. */
+static void x5snap_task()
+{
+    char buf[200];
+    msleep(1500);                                   /* menu closed, LV settled */
+    FILE *t = FIO_CreateFile("ML/LOGS/X5SNAP.TXT");
+    raw_lv_request();
+    msleep(600);
+    int ok = raw_update_params();
+    struct vram_info *v = get_yuv422_vram();
+    snprintf(buf, sizeof(buf), "x5 snapshot: lv=%d zoom=%d raw ok=%d %dx%d pitch %d buf %x active %d,%d-%d,%d | yuv %x %dx%d pitch %d\n",
+             lv, lv_dispsize, ok, raw_info.width, raw_info.height, raw_info.pitch, (uint32_t) raw_info.buffer,
+             raw_info.active_area.x1, raw_info.active_area.y1, raw_info.active_area.x2, raw_info.active_area.y2,
+             v ? (uint32_t) v->vram : 0, v ? v->width : 0, v ? v->height : 0, v ? v->pitch : 0);
+    if (t) { FIO_WriteFile(t, buf, strlen(buf)); }
+    if (!lv || !ok || !raw_info.buffer || !v || !v->vram || v->pitch <= 0 || v->height <= 0)
+    {
+        if (t) { const char *m = "abort: need LiveView with raw\n"; FIO_WriteFile(t, m, strlen(m)); FIO_CloseFile(t); }
+        raw_lv_release();
+        NotifyBox(5000, "5x snapshot: no LiveView raw. Enable RAW video first.");
+        rawdump_running = 0;
+        return;
+    }
+    /* YUV first (it changes every frame; the raw band follows within a frame or two) */
+    int ysz = v->pitch * v->height;
+    void *ycopy = fio_malloc(ysz);
+    if (ycopy) memcpy(ycopy, v->vram, ysz);
+    FILE *fy = FIO_CreateFile("ML/LOGS/X5YUV.BIN");
+    if (fy && ycopy)
+    {
+        uint32_t hdr[4] = { 0x56555958, v->width, v->height, v->pitch };   /* "XYUV" */
+        FIO_WriteFile(fy, hdr, sizeof(hdr));
+        FIO_WriteFile(fy, ycopy, ysz);
+    }
+    if (fy) FIO_CloseFile(fy);
+    if (ycopy) fio_free(ycopy);
+    int rsz = raw_info.pitch * raw_info.height;
+    FILE *fr = FIO_CreateFile("ML/LOGS/X5RAW.BIN");
+    if (fr)
+    {
+        uint32_t hdr[4] = { 0x57415258, raw_info.width, raw_info.height, raw_info.pitch };   /* "XRAW" */
+        FIO_WriteFile(fr, hdr, sizeof(hdr));
+        FIO_WriteFile(fr, UNCACHEABLE(raw_info.buffer), rsz);
+        FIO_CloseFile(fr);
+    }
+    raw_lv_release();
+    if (t) { const char *m = "saved X5YUV.BIN + X5RAW.BIN\n"; FIO_WriteFile(t, m, strlen(m)); FIO_CloseFile(t); }
+    NotifyBox(5000, "5x snapshot saved (ML/LOGS/X5*.BIN). Bring the card to the PC.");
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(x5snap_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("x5snap_task", 0x1e, 0x2000, x5snap_task, 0);
+}
+
+
+/* TEST (2026-11-29): 1:1 crop at 1x, so autofocus keeps working (the M50 only magnifies in MF).
+ * ROM: SensorMode = FUN_e00da4d0(seq mode, rate): seq 1 rate 0 -> SM7 (photo 3x5), seq 13 -> SM13
+ * (x5, 4288x1202 1:1). SetTgParam FUN_e00da8b4(a, b, &c) copies b+0xc / +8 (seq / rate) to ctrl
+ * 0x123c8 +0x60 / +0x64 and b+0x14 (zoom 0x10000 / 0x50000) to +0x68. Its only caller,
+ * FUN_e0084f20(obj, msg), does: obj+0x1c = msg[1], obj+0x20 = msg[2], c = msg[0],
+ * SetTgParam(msg[1], msg[2], &c), FUN_e00dab7e(msg[2]); skipped when obj+0x24 / +0x28 set.
+ * We replace FUN_e0084f20 (MMU hook, one 64k page, runtime only, gone after a restart) with the
+ * same steps in C: it logs every call, saves a copy of a and b while Canon is in 5x (seq 13),
+ * and when "swap" is on, hands Canon those 5x copies instead of the 1x (seq 1 rate 0) ones. */
+#define X1_HOOK_ADDR 0xe0084f20
+#define X1_A_SIZE    0x40
+#define X1_B_SIZE    0x500
+typedef void (*x1_settg_t)(uint32_t a, uint32_t b, uint32_t *c);
+typedef void (*x1_tail_t)(uint32_t b);
+static int x1_hooked = 0, x1_swap = 0, x1_have5 = 0, x1_swaps = 0;
+static uint8_t x1_a5[X1_A_SIZE], x1_b5[X1_B_SIZE];
+/* High-fps TEST (2026-11-29): Canon's VD table has seq 6 rate 10 / 11 = 0x1a5 / 0x1f9 lines
+ * (SensorMode 8, the HFR readout). In HFR movie mode LV still runs seq 6 rate 0 at 59.95 and only
+ * Canon's own H.264 recording switches. Here, in photo LV 1x (seq 1 rate 0), Canon gets a copy of
+ * its own b struct with seq / rate set to the HFR ones. 0 = off, 1 = rate 10, 2 = rate 11. */
+static int x1_hfr = 0, x1_hfr_n = 0;
+static uint8_t x1_bh[X1_B_SIZE];
+/* candidates from the VD table (lines per frame in brackets): seq 6 r10 (0x1a5) / r11 (0x1f9) =
+ * Canon's HFR; seq 2 r7 (0x159) and seq 16 r8 (0x1cb) are the other short ones (2026-11-30) */
+#define X1_HFR_N 6
+/* 2026-12-01: first candidate = seq 5 rate 4 = Canon's movie FHD 3x3 readout (SensorMode 6, 2096x1164,
+ * 23.98) asked for in photo LV: nearly full-height 3x3 with the encoder free for lossless. The
+ * Open Gate 3x3 RAM patches stop at 838 rows whatever the frame time (M01-0136 24p / 0137 59.94p),
+ * and every per-mode difference hangs off this seq number. seq 6/10 (HFR) froze at once. */
+static const int x1_hfr_seq[X1_HFR_N]  = { 0, 5, 6, 6, 2, 16 };
+static const int x1_hfr_rate[X1_HFR_N] = { 0, 4, 10, 11, 7, 8 };
+static const char *x1_hfr_name[X1_HFR_N] = { "OFF", "seq 5/4 (movie 3x3 in photo)", "seq 6/10 (HFR 120?)", "seq 6/11 (HFR 100?)",
+                                            "seq 2/7 (345 lines)", "seq 16/8 (459 lines)" };
+static uint8_t x1_hook_mem[8];
+static struct { uint32_t a, b, c, seq, rate, zoom, swapped; } x1_ring[16];
+static volatile int x1_ring_n = 0;
+
+static void x1_hook(uint32_t *obj, uint32_t *msg)
+{
+    if (obj[0x24 / 4] || obj[0x28 / 4]) { obj[0x28 / 4] = 0; return; }
+    uint32_t a = msg[1], b = msg[2], c = msg[0];
+    /* SetTgParam accepts b = 0 (it checks), so do we */
+    uint32_t seq = b ? ((uint32_t *) b)[0xc / 4] : 0xff, rate = b ? ((uint32_t *) b)[8 / 4] : 0xff;
+    uint32_t zoom = b ? ((uint32_t *) b)[0x14 / 4] : 0;
+    int swapped = 0;
+    if (seq == 13 && a && b)
+    {
+        memcpy(x1_a5, (void *) a, X1_A_SIZE);
+        memcpy(x1_b5, (void *) b, X1_B_SIZE);
+        x1_have5 = 1;
+    }
+    else if (x1_hfr && b && seq == 1 && rate == 0)
+    {
+        memcpy(x1_bh, (void *) b, X1_B_SIZE);
+        ((uint32_t *) x1_bh)[0xc / 4] = x1_hfr_seq[x1_hfr];
+        ((uint32_t *) x1_bh)[8 / 4] = x1_hfr_rate[x1_hfr];
+        b = (uint32_t) x1_bh; swapped = 2; x1_hfr_n++;
+    }
+    else if (x1_swap && x1_have5 && seq == 1 && rate == 0)
+    {
+        a = (uint32_t) x1_a5; b = (uint32_t) x1_b5; swapped = 1; x1_swaps++;
+    }
+    int n = x1_ring_n % 16;
+    x1_ring[n].a = msg[1]; x1_ring[n].b = msg[2]; x1_ring[n].c = c; x1_ring[n].seq = seq;
+    x1_ring[n].rate = rate; x1_ring[n].zoom = zoom; x1_ring[n].swapped = swapped;
+    x1_ring_n++;
+    obj[0x1c / 4] = a;
+    obj[0x20 / 4] = b;
+    ((x1_settg_t) 0xe00da8b5)(a, b, &c);
+    ((x1_tail_t) 0xe00dab7f)(b);
+}
+
+static void x1_log(const char *line)
+{
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/X1CROP.TXT");
+    if (f) { my_fprintf(f, "%s\n", line); FIO_CloseFile(f); }
+}
+
+static void x1_watch_task()
+{
+    char buf[200];
+    int done = 0, last_w = 0, last_h = 0;
+    while (x1_hooked)
+    {
+        while (done < x1_ring_n)
+        {
+            int n = done % 16;
+            snprintf(buf, sizeof(buf), "SetTg #%d: a %x b %x c %x seq %d rate %d zoom %x%s | lv=%d zoom x%d",
+                     done, x1_ring[n].a, x1_ring[n].b, x1_ring[n].c, x1_ring[n].seq, x1_ring[n].rate,
+                     x1_ring[n].zoom, x1_ring[n].swapped == 2 ? " -> HFR readout" : x1_ring[n].swapped ? " SWAPPED to 5x" : "", lv, lv_dispsize);
+            x1_log(buf);
+            done++;
+        }
+        if (lv && (raw_info.width != last_w || raw_info.height != last_h))
+        {
+            raw_lv_request();
+            msleep(300);
+            raw_update_params();
+            raw_lv_release();
+            snprintf(buf, sizeof(buf), "raw now %dx%d, zoom x%d, SensorMode %d, fps %d",
+                     raw_info.width, raw_info.height, lv_dispsize, *(volatile uint32_t *) (0xef24 + 8), lv_vsync_fps_x1000());
+            x1_log(buf);
+            last_w = raw_info.width; last_h = raw_info.height;
+        }
+        msleep(200);
+    }
+}
+
+/* install the SetTgParam hook (photo mode only); 0 = ok */
+static int x1_install()
+{
+    char buf[200];
+    if (x1_hooked) return 0;
+    if (*(volatile uint32_t *) X1_HOOK_ADDR != 0x460db5f8 || *(volatile uint32_t *) (X1_HOOK_ADDR + 4) != 0x460449de
+        || is_movie_mode())
+    {
+        snprintf(buf, sizeof(buf), "arm abort: code at %x is %08x %08x, movie %d", X1_HOOK_ADDR,
+                 *(volatile uint32_t *) X1_HOOK_ADDR, *(volatile uint32_t *) (X1_HOOK_ADDR + 4), is_movie_mode());
+        x1_log(buf);
+        NotifyBox(5000, "Readout hook: abort (photo mode only). ML/LOGS/X1CROP.TXT");
+        return 1;
+    }
+    static uint8_t orig[8] = { 0xf8, 0xb5, 0x0d, 0x46, 0xde, 0x49, 0x04, 0x46 };
+    struct function_hook_patch fp = { .patch_addr = X1_HOOK_ADDR, .target_function_addr = (uint32_t) &x1_hook,
+                                      .description = "rawdump: SetTgParam readout hook" };
+    memcpy(fp.orig_content, orig, 8);
+    static struct patch p;
+    int err = convert_f_patch_to_patch(&fp, &p, x1_hook_mem);
+    if (!err) err = apply_patches(&p, 1);
+    snprintf(buf, sizeof(buf), "=== SetTgParam hook: err %d, code now %08x %08x, target %x",
+             err, *(volatile uint32_t *) X1_HOOK_ADDR, *(volatile uint32_t *) (X1_HOOK_ADDR + 4), (uint32_t) &x1_hook);
+    x1_log(buf);
+    if (err)
+    {
+        NotifyBox(6000, "Readout hook failed (Open Gate test armed? restart). Log in ML/LOGS");
+        return 1;
+    }
+    x1_hooked = 1;
+    task_create("x1_watch", 0x1e, 0x2000, x1_watch_task, 0);
+    return 0;
+}
+
+static void x1_arm_task()
+{
+    char buf[200];
+    msleep(300);
+    if (x1_hooked)
+    {
+        x1_swap = !x1_swap;
+        snprintf(buf, sizeof(buf), "swap %s (have 5x copy %d)", x1_swap ? "ON" : "OFF", x1_have5);
+        x1_log(buf);
+        NotifyBox(6000, x1_swap ? (x1_have5 ? "1x crop ON. Leave LV and come back (Playback, half-press)."
+                                            : "1x crop ON, but go to 5x once first, then back to 1x.")
+                                : "1x crop OFF. Leave LV and come back.");
+        rawdump_running = 0;
+        return;
+    }
+    if (!x1_install())
+        NotifyBox(8000, "1x crop hook in. Now: MF, magnify 5x, back to 1x, then select again.");
+    rawdump_running = 0;
+}
+
+static void hfr_task()
+{
+    char buf[120];
+    msleep(300);
+    if (x1_install()) { rawdump_running = 0; return; }
+    x1_swap = 0;    /* one readout trick at a time */
+    x1_hfr = (x1_hfr + 1) % X1_HFR_N;
+    snprintf(buf, sizeof(buf), "HFR readout %s", x1_hfr_name[x1_hfr]);
+    x1_log(buf);
+    NotifyBox(6000, x1_hfr ? "High-fps readout ON. Leave LV and come back (Playback, half-press)."
+                           : "High-fps readout OFF. Leave LV and come back.");
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(hfr_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("hfr_task", 0x1e, 0x2000, hfr_task, 0);
+}
+
+static MENU_UPDATE_FUNC(hfr_update)
+{
+    if (x1_hfr) MENU_SET_VALUE("%s, %d frames", x1_hfr_name[x1_hfr], x1_hfr_n);
+    else MENU_SET_VALUE("OFF");
+}
+
+static MENU_SELECT_FUNC(x1_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("x1_arm", 0x1e, 0x2000, x1_arm_task, 0);
+}
+
+static MENU_UPDATE_FUNC(x1_update)
+{
+    if (!x1_hooked) MENU_SET_VALUE("off");
+    else MENU_SET_VALUE("%s%s, %d swaps", x1_swap ? "SWAP ON" : "logging", x1_have5 ? ", 5x saved" : ", need 5x once", x1_swaps);
+}
+
+/* 2026-12-01: READ-ONLY sensor info dump, one snapshot per select, for diffing the readout setup
+ * of photo LV (SensorMode 7, 838 rows) against Canon's working movie FHD 3x3 (SM6, 1164 rows),
+ * 4K (SM12) and 5x (SM13): who decides the row count. Nothing is written except the files:
+ * ML/LOGS/OGI_NN.BIN (raw memory, regions listed in OGINFO.TXT) and OGINFO.TXT (summary). */
+static int ogi_n = 0;
+static int ogi_ram_ok(uint32_t a) { return a >= 0x1000 && a < 0x60000000 && !(a & 3); }
+
+static void ogi_task()
+{
+    char name[40], buf[260];
+    msleep(1500);                                 /* let the menu close and LV settle */
+    void *chunk = fio_malloc(0x10000);
+    if (!chunk) { NotifyBox(5000, "Info dump: no memory"); rawdump_running = 0; return; }
+    NotifyBox(10000, "Info dump: saving (about 64 MB, ~5 seconds)...");
+    for (int i = 0; i < 99; i++)                  /* next free number, so snapshots never overwrite */
+    {
+        snprintf(name, sizeof(name), "ML/LOGS/OGI_%02d.BIN", i);
+        uint32_t sz;
+        if (FIO_GetFileSize(name, &sz) != 0) { ogi_n = i; break; }
+    }
+    snprintf(name, sizeof(name), "ML/LOGS/OGI_%02d.BIN", ogi_n);
+    FILE *fb = FIO_CreateFile(name);
+    FILE *ft = FIO_CreateFileOrAppend("ML/LOGS/OGINFO.TXT");
+    if (!fb || !ft) { if (fb) FIO_CloseFile(fb); if (ft) FIO_CloseFile(ft); fio_free(chunk);
+                      NotifyBox(5000, "Info dump: can't write ML/LOGS"); rawdump_running = 0; return; }
+
+    uint32_t P = MEM(0xeedc + 0x18), Q = MEM(0xeedc + 0x1c), smode = MEM(0xef24 + 8);
+    uint32_t dz = MEM(0x206e4);
+    my_fprintf(ft, "=== snap %02d: SensorMode %d ctrl seq %d rate %d zoom %x | movie %d lv %d dispsize %d video_mode %d fps %d raw %dx%d | P %x Q %x defect %x | TG A %x B %x b8 %x FE %x Mem1 %d/%d\n",
+               ogi_n, smode, MEM(0x123c8 + 0x60), MEM(0x123c8 + 0x64), MEM(0x123c8 + 0x68),
+               is_movie_mode(), lv, lv_dispsize, video_mode_resolution, lv_vsync_fps_x1000(),
+               raw_info.width, raw_info.height, P, Q, dz,
+               MEM(0xD0406198), MEM(0xD04061A4), MEM(0xD04061B8), MEM(0xD041224C), MEM(0x12748 + 0x18), MEM(0x12748 + 0x1c));
+
+    /* regions: plain RAM is copied as is; MMIO (TG / front-end) word by word */
+    struct { const char *n; uint32_t a, len; int mmio; } R[16];
+    int nr = 0;
+    R[nr].n = "lowram 0x1000..0x40000 (globals: ctrl 0x123c8, Mem1 0x12748, 0xeedc, 0xef24, 0x206e4)"; R[nr].a = 0x1000; R[nr].len = 0x3f000; R[nr++].mmio = 0;
+    if (ogi_ram_ok(Q) && Q > 0x4b9c)
+    { R[nr].n = "RAM copy of ROM 0xe19e0000 block (sensor lists, TG lists)"; R[nr].a = Q - 0x4b9c; R[nr].len = 0x10000; R[nr++].mmio = 0; }
+    R[nr].n = "SetTgParam a/b structs 0x9c4000"; R[nr].a = 0x9c4000; R[nr].len = 0xa000; R[nr++].mmio = 0;
+    /* everything else Canon keeps for LV / readout / capture, to search offline (read-only) */
+    R[nr].n = "main RAM 0x40000..0x4000000"; R[nr].a = 0x40000; R[nr].len = 0x3fc0000; R[nr++].mmio = 0;
+    R[nr].n = "EvfState area 0xd60000"; R[nr].a = 0xd60000; R[nr].len = 0x2000; R[nr++].mmio = 0;
+    if (ogi_ram_ok(dz))
+    {
+        R[nr].n = "defect controller struct *(0x206e4)"; R[nr].a = dz; R[nr].len = 0x100; R[nr++].mmio = 0;
+        for (int k = 0x0c; k <= 0x38 && nr < 14; k += 4)
+        {
+            uint32_t p = MEM(dz + k);
+            if (ogi_ram_ok(p)) { R[nr].n = "defect table ptr"; R[nr].a = p; R[nr].len = 0x400; R[nr++].mmio = 0; }
+        }
+    }
+    if (nr < 15) { R[nr].n = "TG regs 0xD0406000"; R[nr].a = 0xD0406000; R[nr].len = 0x200; R[nr++].mmio = 1; }
+    if (nr < 16) { R[nr].n = "front-end regs 0xD0412200"; R[nr].a = 0xD0412200; R[nr].len = 0x100; R[nr++].mmio = 1; }
+
+    uint32_t off = 0;
+    for (int r = 0; r < nr; r++)
+    {
+        my_fprintf(ft, "  region %d at file offset 0x%x: 0x%x + 0x%x  %s\n", r, off, R[r].a, R[r].len, R[r].n);
+        for (uint32_t done = 0; done < R[r].len; done += 0x10000)
+        {
+            uint32_t n = MIN(0x10000, R[r].len - done);
+            volatile uint32_t *src = (volatile uint32_t *) (R[r].a + done);
+            uint32_t *dst = (uint32_t *) chunk;
+            for (uint32_t w = 0; w < n / 4; w++) dst[w] = src[w];
+            FIO_WriteFile(fb, chunk, n);
+        }
+        off += R[r].len;
+    }
+    /* readout hook ring (only when 1x crop / high-fps hook is in) */
+    for (int i = MAX(0, x1_ring_n - 8); i < x1_ring_n; i++)
+    {
+        int k = i % 16;
+        snprintf(buf, sizeof(buf), "  SetTg #%d: a %x b %x c %x seq %d rate %d zoom %x swapped %d", i, x1_ring[k].a, x1_ring[k].b,
+                 x1_ring[k].c, x1_ring[k].seq, x1_ring[k].rate, x1_ring[k].zoom, x1_ring[k].swapped);
+        my_fprintf(ft, "%s\n", buf);
+    }
+    FIO_CloseFile(fb); FIO_CloseFile(ft);
+    fio_free(chunk);
+    NotifyBox(5000, "Info dump %d saved (SensorMode %d, 64 MB). Next mode, select again.", ogi_n, smode);
+    ogi_n++;
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(ogi_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("ogi_task", 0x1e, 0x2000, ogi_task, 0);
+}
+
+/* 2026-12-01: SENSOR SEND LOG (TEST). Hooks Canon's two CMOS list senders (same 64k page):
+ *   0xe0824d02 PIO sender (reached through the stub 0xe082cb68, 73 call sites in the LV code)
+ *   0xe0824e34 DMA sender (the 442-word setup lists, through 0xe08250a0)
+ * and records every list sent: caller, list address, length, and the values of the registers
+ * that may set the readout (rows). Goal: why Open Gate 3x3 frames stop at 838 rows while
+ * every list in memory says 1370. ML's hook overwrites the first 8 bytes of each function; the
+ * stubs below log, then redo those 8 bytes as ARM code (same registers, same stack) and jump
+ * back into Canon's Thumb code after them. Both original prologues load the literal at
+ * 0xe0824f4c; its value is read at install time. */
+#define SL_PIO 0xe0824d02
+#define SL_DMA 0xe0824e34
+#define SL_LIT 0xe0824f4c
+#define SL_N   400
+static const uint8_t sl_pio_orig[8] = { 0x2d, 0xe9, 0xf8, 0x4f, 0x04, 0x46, 0x90, 0x4d };
+static const uint8_t sl_dma_orig[8] = { 0x2d, 0xe9, 0xf8, 0x43, 0x06, 0x46, 0xdf, 0xf8 };
+static const uint16_t sl_regs[] = { 0x28, 0x2c, 0x2d, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x50, 0x51, 0x53, 0x63, 0x64, 0x65, 0x68, 0x6b, 0x78, 0x93, 0x9c, 0x9d, 0x1f9 };
+#define SL_NR ((int) COUNT(sl_regs))
+static volatile struct { uint32_t ms, kind, lr, list, arg, len, w0, rep, vals[SL_NR]; } sl_ring[SL_N];
+static volatile uint32_t sl_n = 0, sl_written = 0;
+volatile uint32_t sl_lit = 0;
+static int sl_on = 0;
+static uint8_t sl_hook_mem[16];
+
+static void __attribute__((used)) sl_note(uint32_t list, uint32_t arg, uint32_t lr, uint32_t kind)
+{
+    uint32_t old = cli();
+    uint32_t n = sl_n;
+    /* run 1 (2026-12-01): two per-frame sends filled 400 entries in 8 s. Same caller + list as
+     * one of the last 4 entries = a repeat: count it there, keep the first values. */
+    for (uint32_t k = n > 4 ? n - 4 : 0; k < n; k++)
+        if (sl_ring[k].lr == lr && sl_ring[k].list == list && k >= sl_written) { sl_ring[k].rep++; sei(old); return; }
+    if (n >= SL_N) { sei(old); return; }
+    sl_n = n + 1;
+    sei(old);
+    sl_ring[n].ms = get_ms_clock(); sl_ring[n].kind = kind; sl_ring[n].lr = lr;
+    sl_ring[n].list = list; sl_ring[n].arg = arg; sl_ring[n].len = 0; sl_ring[n].w0 = 0; sl_ring[n].rep = 0;
+    for (int r = 0; r < SL_NR; r++) sl_ring[n].vals[r] = 0xffffffff;
+    if (list < 0x1000 || list >= 0x80000000 || (list & 3)) return;
+    volatile uint32_t *w = (volatile uint32_t *) list;
+    sl_ring[n].w0 = w[0];
+    int len = 0, max = kind ? 600 : 200, ff = 0;
+    for (len = 0; len < max; len++)
+    {
+        uint32_t v = w[len];
+        if (v == 0xffffffff) { if (kind && len < 8) { ff++; continue; } break; }   /* DMA lists start with a header */
+        uint32_t reg = v >> 22;
+        for (int r = 0; r < SL_NR; r++) if (sl_regs[r] == reg) sl_ring[n].vals[r] = v & 0x3fffff;
+    }
+    sl_ring[n].len = len;
+}
+
+static void __attribute__((naked)) sl_pio_tramp(void)
+{
+    asm volatile(
+        "push {r0-r3, ip, lr}\n"
+        "mov r2, lr\n"
+        "mov r3, #0\n"
+        "ldr ip, =sl_note\n"
+        "blx ip\n"
+        "pop {r0-r3, ip, lr}\n"
+        "push {r3-r11, lr}\n"          /* Canon: stmdb sp!, {r3-r9, sl, fp, lr} */
+        "mov r4, r0\n"                 /* Canon: mov r4, r0 */
+        "ldr r5, =sl_lit\n"            /* Canon: ldr r5, [pc, #576] (= *0xe0824f4c) */
+        "ldr r5, [r5]\n"
+        "ldr pc, =0xe0824d0b\n"        /* back into Canon (Thumb) after the 8 bytes */
+        ".ltorg\n");
+}
+
+static void __attribute__((naked)) sl_dma_tramp(void)
+{
+    asm volatile(
+        "push {r0-r3, ip, lr}\n"
+        "mov r2, lr\n"
+        "mov r3, #1\n"
+        "ldr ip, =sl_note\n"
+        "blx ip\n"
+        "pop {r0-r3, ip, lr}\n"
+        "push {r3-r9, lr}\n"           /* Canon: stmdb sp!, {r3-r9, lr} */
+        "mov r6, r0\n"                 /* Canon: mov r6, r0 */
+        "ldr r8, =sl_lit\n"            /* Canon: ldr.w r8, [pc, #272] (= *0xe0824f4c) */
+        "ldr r8, [r8]\n"
+        "ldr pc, =0xe0824e3f\n"
+        ".ltorg\n");
+}
+
+static void sl_write()
+{
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/SENDLOG.TXT");
+    if (!f) return;
+    uint32_t n = MIN(sl_n, SL_N);
+    my_fprintf(f, "=== write at %d ms: SensorMode %d ctrl seq %d rate %d | movie %d lv %d dispsize %d raw %dx%d | entries %d..%d%s\n",
+               get_ms_clock(), MEM(0xef24 + 8), MEM(0x123c8 + 0x60), MEM(0x123c8 + 0x64), is_movie_mode(), lv, lv_dispsize,
+               raw_info.width, raw_info.height, sl_written, n, sl_n >= SL_N ? " (ring FULL)" : "");
+    for (uint32_t i = sl_written; i < n; i++)
+    {
+        char b[300];
+        int len = snprintf(b, sizeof(b), "%d %s lr %x list %x arg %x len %d w0 %x x%d |", sl_ring[i].ms, sl_ring[i].kind ? "DMA" : "PIO",
+                           sl_ring[i].lr, sl_ring[i].list, sl_ring[i].arg, sl_ring[i].len, sl_ring[i].w0, sl_ring[i].rep + 1);
+        for (int r = 0; r < SL_NR && len < (int) sizeof(b) - 16; r++)
+            if (sl_ring[i].vals[r] != 0xffffffff) len += snprintf(b + len, sizeof(b) - len, " %x=%x", sl_regs[r], sl_ring[i].vals[r]);
+        my_fprintf(f, "%s\n", b);
+    }
+    sl_written = n;
+    FIO_CloseFile(f);
+}
+
+static void sl_task()
+{
+    msleep(300);
+    if (sl_on)
+    {
+        sl_write();
+        NotifyBox(5000, "Send log: %d lists so far, written. Next mode, select again.", sl_n);
+        rawdump_running = 0;
+        return;
+    }
+    if (memcmp((void *) SL_PIO, sl_pio_orig, 8) || memcmp((void *) SL_DMA, sl_dma_orig, 8))
+    {
+        NotifyBox(6000, "Send log: firmware code not as expected, nothing done");
+        rawdump_running = 0;
+        return;
+    }
+    sl_lit = MEM(SL_LIT);
+    struct function_hook_patch fp[2] = {
+        { .patch_addr = SL_PIO, .target_function_addr = (uint32_t) &sl_pio_tramp, .description = "rawdump: sensor PIO send log" },
+        { .patch_addr = SL_DMA, .target_function_addr = (uint32_t) &sl_dma_tramp, .description = "rawdump: sensor DMA send log" },
+    };
+    memcpy(fp[0].orig_content, sl_pio_orig, 8);
+    memcpy(fp[1].orig_content, sl_dma_orig, 8);
+    static struct patch p[2];
+    int err = convert_f_patch_to_patch(&fp[0], &p[0], sl_hook_mem);
+    if (!err) err = convert_f_patch_to_patch(&fp[1], &p[1], sl_hook_mem + 8);
+    if (!err) err = apply_patches(p, 2);
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/SENDLOG.TXT");
+    if (f) { my_fprintf(f, "=== SEND LOG hooks: err %d, literal %x, pio code now %08x, dma code now %08x\n",
+                        err, sl_lit, MEM(SL_PIO), MEM(SL_DMA)); FIO_CloseFile(f); }
+    if (err) { NotifyBox(6000, "Send log: hook failed (%d). Restart, ML ISO is fine.", err); rawdump_running = 0; return; }
+    sl_on = 1;
+    NotifyBox(6000, "Send log ON. Playback + half-press back, then select again.");
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(sl_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("sl_task", 0x1e, 0x2000, sl_task, 0);
+}
+
+static MENU_UPDATE_FUNC(sl_update)
+{
+    if (sl_on) MENU_SET_VALUE("ON, %d lists", sl_n);
+}
+
+/* 2026-12-01: TALL 5x (TEST). The 5x readout (SensorMode 13) reads a 4288 x 1202 band at 1:1.
+ * At 24p a frame lasts 1560 line periods (timer A 0x2d1), so more rows fit. Canon's own pattern
+ * for SM13 (ROM block 0xe19e0000, RAM copy): vsync list 7 and accum list 10 reg 0x93 = rows + 1,
+ * accum 0x68 = vertical window (start / 2 << 11 | end / 2, 0x17452f = 744..1327 = 1166 rows,
+ * centred at 1035.5), TG a4 / b8 = rows + 2 (Q + 0x2104 / 0x2140), front end = 2 * rows + 3
+ * (Q + 0x68e0, 0x967 for 1202), capture Mem1 height = rows. Arm in 5x, then magnify out to 1x
+ * and back to 5x: Canon re-sends the 5x lists, and the watcher sets the capture height. */
+static int t5_rows_sel = 0, t5_armed = 0, t5_running = 0;
+#define T5_R        (t5_rows_sel == 1 ? 1440 : t5_rows_sel == 2 ? 720 : 1350)
+static uint32_t t5_old[8];
+static volatile uint32_t *t5_ptr[8];
+static int t5_n = 0;
+
+static void t5_set(volatile uint32_t *p, uint32_t v)
+{
+    if (t5_n < 8) { t5_ptr[t5_n] = p; t5_old[t5_n] = *p; t5_n++; }
+    *p = v;
+}
+
+static void t5_watch()
+{
+    char buf[200];
+    t5_running = 1;
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    int left = 0;
+    for (int t = 0; t < 1800 && t5_armed; t++)        /* up to 3 minutes */
+    {
+        msleep(100);
+        uint32_t sm = MEM(0xef24 + 8);
+        if (sm != 13) left = 1;
+        if (left && sm == 13 && lv)
+        {
+            msleep(1500);
+            if (M[6] == 4288 && M[7] == 1202)
+            {
+                M[7] = T5_R;
+                snprintf(buf, sizeof(buf), "T5 GO: back in 5x, capture height 1202 -> %d, FE %x, TG b8 %x, fps %d",
+                         T5_R, MEM(0xD041224C), MEM(0xD04061B8), lv_vsync_fps_x1000());
+            }
+            else
+                snprintf(buf, sizeof(buf), "T5 GO: Mem1 %d/%d not 4288/1202, capture left alone", M[6], M[7]);
+            og3_log(buf);
+            NotifyBox(6000, "Tall 5x: %d rows. Record 3 s. Restart undoes it.", T5_R);
+            break;
+        }
+    }
+    t5_running = 0;
+}
+
+static void t5_task()
+{
+    char buf[240];
+    msleep(800);
+    uint32_t P = MEM(0xeedc + 0x18), Q = MEM(0xeedc + 0x1c), sm = MEM(0xef24 + 8);
+    int ok = P > 0x1000 && P < 0x60000000 && Q > 0x1000 && Q < 0x60000000;
+    volatile uint32_t *v7 = ok ? (volatile uint32_t *) (P + 0x2314 + 7 * 0x180) : 0;
+    volatile uint32_t *a10 = ok ? (volatile uint32_t *) (P + 0x2f14 + 10 * 0x6c) : 0;
+    volatile uint32_t *q = (volatile uint32_t *) Q;
+    int nv = v7 ? ogp_list_len(v7, 96) : -1, na = a10 ? ogp_list_len(a10, 27) : -1;
+    snprintf(buf, sizeof(buf), "=== T5 ARM rows %d: SensorMode %d movie %d lv %d | v7 93=%x | a10 68=%x 93=%x | TG %x=%x %x=%x | FE %x=%x | Mem1 %d/%d",
+             T5_R, sm, is_movie_mode(), lv, nv > 0 ? ogp_list_get(v7, nv, 0x93) : 0,
+             na > 0 ? ogp_list_get(a10, na, 0x68) : 0, na > 0 ? ogp_list_get(a10, na, 0x93) : 0,
+             ok ? q[0x2100 / 4] : 0, ok ? q[0x2104 / 4] : 0, ok ? q[0x213c / 4] : 0, ok ? q[0x2140 / 4] : 0,
+             ok ? q[0x68dc / 4] : 0, ok ? q[0x68e0 / 4] : 0, MEM(0x12748 + 0x18), MEM(0x12748 + 0x1c));
+    og3_log(buf);
+    if (t5_armed || !ok || is_movie_mode() || !lv || sm != 13 || nv <= 0 || na <= 0
+        || ogp_list_get(v7, nv, 0x93) != 0x4b3 || ogp_list_get(a10, na, 0x93) != 0x4b3 || ogp_list_get(a10, na, 0x68) != 0x17452f
+        || q[0x2100 / 4] != 0xD04061A4 || q[0x2104 / 4] != 0x4b4 || q[0x213c / 4] != 0xD04061B8 || q[0x2140 / 4] != 0x4b4
+        || q[0x68dc / 4] != 0xD041224C || q[0x68e0 / 4] != 0x967)
+    {
+        og3_log("T5 abort: need photo M, LiveView in 5x (magnify, MF), not armed, Canon's values; nothing changed");
+        NotifyBox(6000, "Tall 5x: abort (photo M, 5x, restart first). Nothing changed.");
+        rawdump_running = 0;
+        return;
+    }
+    int R = T5_R;
+    int half = (R - 36) / 4, mid = 1035;                    /* window in units of 2 rows */
+    uint32_t win = ((uint32_t) (mid - half) << 11) | (uint32_t) (mid + 1 + half);
+    t5_n = 0;
+    for (int i = 0; i < nv; i++) if ((v7[i] >> 22) == 0x93) t5_set(&v7[i], CMOS_W(0x93, R + 1));
+    for (int i = 0; i < na; i++)
+    {
+        if ((a10[i] >> 22) == 0x93) t5_set(&a10[i], CMOS_W(0x93, R + 1));
+        if ((a10[i] >> 22) == 0x68) t5_set(&a10[i], CMOS_W(0x68, win));
+    }
+    t5_set(&q[0x2104 / 4], R + 2);
+    t5_set(&q[0x2140 / 4], R + 2);
+    t5_set(&q[0x68e0 / 4], 2 * R + 3);
+    t5_armed = 1;
+    snprintf(buf, sizeof(buf), "T5 ARMED: %d values set; 93 %x, window %x (%d..%d x2 rows), TG %x, FE %x. Now magnify to 1x and back to 5x.",
+             t5_n, R + 1, win, mid - half, mid + 1 + half, R + 2, 2 * R + 3);
+    og3_log(buf);
+    NotifyBox(8000, "Tall 5x ARMED. Now magnify out to 1x, then back to 5x.");
+    rawdump_running = 0;
+    if (!t5_running) task_create("t5_watch", 0x1e, 0x2000, t5_watch, 0);
+}
+
+static void t5_disarm_task()
+{
+    msleep(300);
+    for (int i = t5_n - 1; i >= 0; i--) *t5_ptr[i] = t5_old[i];
+    t5_n = 0; t5_armed = 0;
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    if (M[6] == 4288 && M[7] != 1202) M[7] = 1202;
+    og3_log("T5 DISARMED: values restored. Leave 5x and come back (or restart).");
+    NotifyBox(6000, "Tall 5x off. Leave 5x and come back, or restart.");
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(t5_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("t5_task", 0x1e, 0x2000, t5_armed ? t5_disarm_task : t5_task, 0);
+}
+
+static MENU_UPDATE_FUNC(t5_update)
+{
+    MENU_SET_VALUE(t5_armed ? "ON, %d rows" : "OFF", T5_R);
+}
+
+/* 2026-12-01: SHORT 1x (TEST). Photo LV 1x (SensorMode 7, 3x5) reads 838 rows and runs at most
+ * 59.94 (0x26f line periods). Fewer rows = a shorter frame: 500 rows fits ~96 fps, 600 ~80, so
+ * the 60p preset's 1920x490 can run at 96 fps (4x slow motion). Canon's own SM7 values: vsync
+ * list 1 and accum list 4 reg 0x93 = (rows - 20) / 2 (0x199), accum 0x68 = window 28..2037
+ * (0xe7f5, units of 2 rows, ~(rows - 34) * 5 sensor rows), TG a4 / b8 = rows / 2 + 1 (Q + 0x145c /
+ * 0x1498, 0x1a4), front end = rows + 1 (Q + 0x5740, 0x347), capture Mem1 height. Arm in 1x, then
+ * Playback and half-press back (or magnify in and out): Canon re-sends the 1x lists. mlv_lite
+ * allows 72 / 80 / 96 fps once the rows are fewer (photo_lv_timer_b_now). */
+static int s1_rows_sel = 0, s1_armed = 0, s1_running = 0, s1_caph_patched = 0;
+/* photo 1x capture height: ROM table 0xe0f7cda8 entry 0 = {2096, 838}, copied into Mem1 at every
+ * LV start (see OG3_TAB_H). 2026-12-01 camera test: with the sensor at 500 rows and this left at
+ * 838, the LV restart rebooted the camera twice (no crash log, before S1 GO): EDMAC waits for
+ * rows that never come. Tall 5x (sensor rows > capture) and Open Gate run 4 survived. */
+#define S1_TAB_H 0xE0F7CDAC
+#define S1_R        (s1_rows_sel ? 600 : 500)
+static uint32_t s1_old[8];
+static volatile uint32_t *s1_ptr[8];
+static int s1_n = 0;
+
+static void s1_set(volatile uint32_t *p, uint32_t v)
+{
+    if (s1_n < 8) { s1_ptr[s1_n] = p; s1_old[s1_n] = *p; s1_n++; }
+    *p = v;
+}
+
+static void s1_watch()
+{
+    char buf[200];
+    s1_running = 1;
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    int left = 0;
+    for (int t = 0; t < 1800 && s1_armed; t++)        /* up to 3 minutes */
+    {
+        msleep(100);
+        uint32_t sm = MEM(0xef24 + 8);
+        if (sm != 7 || !lv) left = 1;
+        if (left && sm == 7 && lv)
+        {
+            msleep(1500);
+            if (M[6] == 2096 && (M[7] == 838 || M[7] == (uint32_t) S1_R))
+            {
+                int was = M[7];
+                M[7] = S1_R;
+                snprintf(buf, sizeof(buf), "S1 GO: back in 1x, capture height %d (Canon set %d from the table), FE %x, fps %d",
+                         S1_R, was, MEM(0xD041224C), lv_vsync_fps_x1000());
+            }
+            else
+                snprintf(buf, sizeof(buf), "S1 GO: Mem1 %d/%d not 2096/838, capture left alone", M[6], M[7]);
+            og3_log(buf);
+            NotifyBox(6000, "Short 1x: %d rows. Now FPS 96 (or 80) on the panel.", S1_R);
+            break;
+        }
+    }
+    s1_running = 0;
+}
+
+static void s1_task()
+{
+    char buf[240];
+    msleep(800);
+    uint32_t P = MEM(0xeedc + 0x18), Q = MEM(0xeedc + 0x1c), sm = MEM(0xef24 + 8);
+    int ok = P > 0x1000 && P < 0x60000000 && Q > 0x1000 && Q < 0x60000000;
+    volatile uint32_t *v1 = ok ? (volatile uint32_t *) (P + 0x2314 + 1 * 0x180) : 0;
+    volatile uint32_t *a4 = ok ? (volatile uint32_t *) (P + 0x2f14 + 4 * 0x6c) : 0;
+    volatile uint32_t *q = (volatile uint32_t *) Q;
+    int nv = v1 ? ogp_list_len(v1, 96) : -1, na = a4 ? ogp_list_len(a4, 27) : -1;
+    snprintf(buf, sizeof(buf), "=== S1 ARM rows %d: SensorMode %d movie %d lv %d zoom %d | v1 93=%x | a4 68=%x 93=%x | TG %x %x | FE %x | Mem1 %d/%d | OG armed %d",
+             S1_R, sm, is_movie_mode(), lv, lv_dispsize, nv > 0 ? ogp_list_get(v1, nv, 0x93) : 0,
+             na > 0 ? ogp_list_get(a4, na, 0x68) : 0, na > 0 ? ogp_list_get(a4, na, 0x93) : 0,
+             ok ? q[0x145c / 4] : 0, ok ? q[0x1498 / 4] : 0, ok ? q[0x5740 / 4] : 0,
+             MEM(0x12748 + 0x18), MEM(0x12748 + 0x1c), ogp_armed);
+    og3_log(buf);
+    if (s1_armed || ogp_armed || !ok || is_movie_mode() || !lv || sm != 7 || lv_dispsize != 1 || nv <= 0 || na <= 0
+        || ogp_list_get(v1, nv, 0x93) != 0x199 || ogp_list_get(a4, na, 0x93) != 0x199 || ogp_list_get(a4, na, 0x68) != 0xe7f5
+        || q[0x1458 / 4] != 0xD04061A4 || q[0x145c / 4] != 0x1a4 || q[0x1494 / 4] != 0xD04061B8 || q[0x1498 / 4] != 0x1a4
+        || q[0x573c / 4] != 0xD041224C || q[0x5740 / 4] != 0x347)
+    {
+        og3_log("S1 abort: need photo M, LiveView 1x, not armed (and no Open Gate 3x3), Canon's values; nothing changed");
+        NotifyBox(6000, "Short 1x: abort (photo M, 1x, restart first). Nothing changed.");
+        rawdump_running = 0;
+        return;
+    }
+    int R = S1_R;
+    int half = (R - 34) * 5 / 4, mid = 1032;             /* window in units of 2 rows */
+    uint32_t win = ((uint32_t) (mid - half) << 11) | (uint32_t) (mid + 1 + half);
+    s1_n = 0;
+    for (int i = 0; i < nv; i++) if ((v1[i] >> 22) == 0x93) s1_set(&v1[i], CMOS_W(0x93, (R - 20) / 2));
+    for (int i = 0; i < na; i++)
+    {
+        if ((a4[i] >> 22) == 0x93) s1_set(&a4[i], CMOS_W(0x93, (R - 20) / 2));
+        if ((a4[i] >> 22) == 0x68) s1_set(&a4[i], CMOS_W(0x68, win));
+    }
+    s1_set(&q[0x145c / 4], R / 2 + 1);
+    s1_set(&q[0x1498 / 4], R / 2 + 1);
+    s1_set(&q[0x5740 / 4], R + 1);
+    struct patch cp = {
+        .addr = (uint8_t *) S1_TAB_H,
+        .old_value = 838,
+        .new_value = R,
+        .size = 4,
+        .description = "rawdump S1: photo 1x capture height",
+        .is_instruction = 0,
+    };
+    int perr = apply_patches(&cp, 1);
+    s1_caph_patched = (perr == 0);
+    snprintf(buf, sizeof(buf), "S1 capture table 838 -> %d: err=%d, reads now %d", R, perr, (int) MEM(S1_TAB_H));
+    og3_log(buf);
+    if (perr != 0 || MEM(S1_TAB_H) != (uint32_t) R)
+    {
+        if (perr == 0) unpatch_memory(S1_TAB_H);
+        s1_caph_patched = 0;
+        for (int i = s1_n - 1; i >= 0; i--) *s1_ptr[i] = s1_old[i];
+        s1_n = 0;
+        og3_log("S1 abort: capture table patch failed, everything restored");
+        NotifyBox(6000, "Short 1x: abort (capture patch failed). Nothing changed.");
+        rawdump_running = 0;
+        return;
+    }
+    s1_armed = 1;
+    snprintf(buf, sizeof(buf), "S1 ARMED: %d values set; 93 %x, window %x (%d..%d x2 rows), TG %x, FE %x. Now Playback and half-press back.",
+             s1_n, (R - 20) / 2, win, mid - half, mid + 1 + half, R / 2 + 1, R + 1);
+    og3_log(buf);
+    NotifyBox(8000, "Short 1x ARMED. Now Playback, then half-press back.");
+    rawdump_running = 0;
+    if (!s1_running) task_create("s1_watch", 0x1e, 0x2000, s1_watch, 0);
+}
+
+static void s1_disarm_task()
+{
+    msleep(300);
+    for (int i = s1_n - 1; i >= 0; i--) if (s1_ptr[i]) *s1_ptr[i] = s1_old[i];
+    s1_n = 0; s1_armed = 0;
+    if (s1_caph_patched && MEM(S1_TAB_H) != 838) unpatch_memory(S1_TAB_H);
+    s1_caph_patched = 0;
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    if (M[6] == 2096 && M[7] != 838 && M[7] < 838) M[7] = 838;
+    og3_log("S1 DISARMED: values restored. Leave LV and come back (or restart).");
+    NotifyBox(6000, "Short 1x off. Playback and back, or restart.");
+    rawdump_running = 0;
+}
+
+static MENU_SELECT_FUNC(s1_start)
+{
+    /* 2026-12-01 camera test: rebooted twice at the LV restart. Tall 5x and Open Gate run 4 showed
+     * the sensor keeps its row count with these list edits (Tall 5x frames end at 1168 rows) while
+     * the front end does take the new value: 501 lines for 838 sensor rows = reboot. Off until
+     * the send log shows how to change the rows. */
+    if (!s1_armed)
+    {
+        NotifyBox(6000, "Short 1x is off for now: it rebooted the camera (rows don't change yet)");
+        return;
+    }
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("s1_task", 0x1e, 0x2000, s1_armed ? s1_disarm_task : s1_task, 0);
+}
+
+static MENU_UPDATE_FUNC(s1_update)
+{
+    MENU_SET_VALUE(s1_armed ? "ON, %d rows" : "OFF", S1_R);
+}
+
+/* 4K readout in photo mode (TEST, 2026-12-01 afternoon). Canon keeps one 0x4c-byte "LV mode"
+ * record per slot in the GMT object (gmt = *(u32*)0x5344, records at gmt+0x53c, slot 0 = photo
+ * 1x, 1 = 5x, 2 = movie, 5 = photo with servo AF). Field +0 type (0 still, 1 movie), +4 rate (VD
+ * table column), +8 seq (readout), +0xc size class, +0x10 zoom. At every photo LV start
+ * e0489f26 recomputes slot 0/5's rate and seq from tables that only know seq 1/2, and every
+ * consumer (CapPath, EvfDev, PathDependant.c, LVIS) reads its own copy of the record, so the old
+ * SetTgParam-only hook gave an inconsistent picture (and PathDependant asserts on a still-type
+ * record with seq 11 -> the restart loop). Here: Canon's own 4K record (ROM 0xe0b1c41c: type 1,
+ * rate 3, seq 11, class 5) goes into slot 0 (and 5), rate 4 = 23.98 (VD row 11 rate 4 = 0x9b0),
+ * and the two calls in e0489f26 return rate 4 / seq 11, so the next LV start uses the 4K readout
+ * (4368x2202 1:1) in photo mode, where lossless works. All RAM + one MMU page: a restart undoes it.
+ * Found by a ROM read (scratchpad helper_4k_photo.md); never run on the camera. */
+#define K4_GMT_PTR   0x5344
+#define K4_REC_OFF   0x53c
+#define K4_REC_WORDS (0x4c / 4)
+#define K4_ROM_REC   0xe0b1c41c
+#define K4_PATCH_A   0xe0489f54     /* mov r0,r4 ; bl e0489ec6 (rate) ; cmp r0,#13 */
+#define K4_PATCH_B   0xe0489f8c     /* mov r0,r5 ; bl e0489e94 (seq)  ; mov r1,r0  */
+static int k4_armed = 0, k4_slot5 = 0;
+/* 2026-12-01 first camera run: the readout switched (SensorMode 12, 4368x2202), then
+ * ASSERT PSaveTiming (ImageSequenceStore.c:217, setter e044fe9c: value must be != 0). SetTgParam
+ * fills it from u16 tables in the block T = *(0x123c8+0x5c) (same block as the VD table), one
+ * table every 0x208 bytes, rows of 13 rates per seq (26 bytes): ROD at +0x410, RPS +0x618, SetP
+ * +0x208, more line-count tables up to +0x1248. These are built in RAM, likely only for the
+ * readouts the current mode uses, so in photo mode row 11 is probably zero. Fix: in movie 4K,
+ * select the test once (saves row 11 of all tables); in photo, arming fills only the zero
+ * entries of row 11 from that copy (logged, restored on disarm). */
+#define K4_TABS 10
+#define K4_TAB_STEP 0x208
+#define K4_SEQ 11
+static int k4_have_mov = 0, k4_filled = 0;
+static uint32_t k4_tab_mov = 0;
+static uint16_t k4_mov[K4_TABS][13];
+static volatile uint16_t *k4_fill_ptr[K4_TABS * 13];
+static uint16_t k4_fill_old[K4_TABS * 13];
+
+static volatile uint16_t *k4_row(uint32_t tab, int t)
+{
+    return (volatile uint16_t *) (tab + t * K4_TAB_STEP + K4_SEQ * 0x1a);
+}
+
+static int k4_tab_ok(uint32_t tab)
+{
+    return tab > 0x1000 && tab < 0x60000000 && !(tab & 1);
+}
+
+static void k4_log_rows(const char *tag, uint32_t tab)
+{
+    char buf[240];
+    for (int t = 0; t < K4_TABS; t++)
+    {
+        volatile uint16_t *r = k4_row(tab, t);
+        snprintf(buf, sizeof(buf), "%s T=%x +%x row11: %x %x %x %x %x %x %x %x %x %x %x %x %x", tag, tab, t * K4_TAB_STEP,
+                 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12]);
+        og3_log(buf);
+    }
+}
+static uint32_t k4_saved[2][K4_REC_WORDS];
+static uint8_t k4_old_a[8] = { 0x20, 0x46, 0xff, 0xf7, 0xb6, 0xff, 0x0d, 0x28 };
+static uint8_t k4_new_a[8] = { 0x20, 0x46, 0x04, 0x20, 0x00, 0xbf, 0x0d, 0x28 };   /* movs r0,#4 ; nop */
+static uint8_t k4_old_b[8] = { 0x28, 0x46, 0xff, 0xf7, 0x81, 0xff, 0x01, 0x46 };
+static uint8_t k4_new_b[8] = { 0x28, 0x46, 0x0b, 0x20, 0x00, 0xbf, 0x01, 0x46 };   /* movs r0,#11 ; nop */
+/* 2026-12-02 (research_4kphoto.md): gmtVDTimming (e048c0c4, every VD) runs "FR Change": gate
+ * e04908d0, then rate lookup e0489ec6 written straight to slot 0 rate (gmt+0x540) + GMT event 8
+ * -> SetTgParam with rate 0/2 on seq 11 = zero timings, dwHdCount assert at +2.5 s. Skip the gate
+ * (bl e04908d0 -> movs r0,#0 ; nop) while armed. Same 64 KB page as A and B. */
+#define K4_PATCH_C   0xe048c608
+static uint8_t k4_old_c[4] = { 0x04, 0xf0, 0x62, 0xf9 };
+
+/* Canon's PSaveTiming setter (ImageSequenceStore.c:217/218) asserts on 0. In photo mode with the
+ * 4K readout it got 0 although the timing tables are identical to movie's (2026-12-01 T8 retry:
+ * same T, row 11 rate 4 filled). Patch: a zero argument becomes movie 4K's value, instead of the
+ * assert. e044fea2..e044feba (24 bytes): cbnz r5,+4 ; movw r5,#A ; cbnz r4,+4 ; movw r4,#B ; 6x nop */
+#define K4_PS_ADDR   0xe044fea2
+#define K4_PS_STORE  0xef24          /* ImageSequenceStore: +8 SensorMode, +0x18/+0x1c PSave, Reset */
+#define K4_P         0xa3594         /* ImageController LV parameters: +4 ROD, +8 RPS, +0x24 SensorMode */
+static uint8_t k4_old_ps[24] = { 0x04, 0xd1, 0xd9, 0x22, 0xbb, 0xa1, 0xe8, 0xa0, 0x36, 0xf3, 0xa5, 0xfb,
+                                 0x24, 0xb9, 0xda, 0x22, 0xb8, 0xa1, 0xe8, 0xa0, 0x36, 0xf3, 0x9f, 0xfb };
+static uint8_t k4_new_ps[24];
+static uint32_t k4_ps_mov = 0, k4_rps_mov = 0, k4_ps_patched = 0;
+
+static void k4_movw(uint8_t *o, int rd, uint32_t v)     /* Thumb-2 MOVW rd,#v (T3) */
+{
+    uint16_t h1 = 0xf240 | ((v >> 1) & 0x400) | ((v >> 12) & 0xf);
+    uint16_t h2 = ((v << 4) & 0x7000) | (rd << 8) | (v & 0xff);
+    o[0] = h1 & 0xff; o[1] = h1 >> 8; o[2] = h2 & 0xff; o[3] = h2 >> 8;
+}
+
+static void k4_log_p(const char *tag)
+{
+    char buf[200];
+    uint32_t gmt = MEM(K4_GMT_PTR);
+    snprintf(buf, sizeof(buf), "%s: P rod %x rps %x mode %x %x | store mode %d psave %x reset %x | T %x | slot0 rate %d seq %d | 6e34 %d | B %x",
+             tag, MEM(K4_P + 4), MEM(K4_P + 8), MEM(K4_P + 0x24), MEM(K4_P + 0x28),
+             MEM(K4_PS_STORE + 8), MEM(K4_PS_STORE + 0x18), MEM(K4_PS_STORE + 0x1c), MEM(0x123c8 + 0x5c),
+             gmt ? (int) MEM(gmt + 0x540) : -1, gmt ? (int) MEM(gmt + 0x544) : -1, MEM(0x6e34), MEM(0xD04061A4));
+    og3_log(buf);
+}
+
+static volatile uint32_t *k4_rec(int slot)
+{
+    uint32_t gmt = MEM(K4_GMT_PTR);
+    if (gmt < 0x1000 || gmt >= 0x40000000 || (gmt & 3)) return 0;
+    return (volatile uint32_t *) (gmt + K4_REC_OFF + slot * 0x4c);
+}
+
+static void k4_watch()
+{
+    char buf[240];
+    volatile uint32_t *M = (volatile uint32_t *) 0x12748;
+    int left = 0;
+    for (int t = 0; t < 1800 && k4_armed; t++)        /* up to 3 minutes */
+    {
+        msleep(100);
+        if (!lv) left = 1;
+        if (left && lv)
+        {
+            k4_log_p("photo LV back");
+            msleep(500);
+            k4_log_p("photo +0.5 s");
+            msleep(2000);
+            k4_log_p("photo +2.5 s");
+            snprintf(buf, sizeof(buf), "4K photo GO: SensorMode %d, capture %dx%d, timer A %x B %x, fps %d, raw %dx%d",
+                     MEM(0xef24 + 8), M[6], M[7], MEM(0xD0406198), MEM(0xD04061A4), lv_vsync_fps_x1000(),
+                     raw_info.width, raw_info.height);
+            og3_log(buf);
+            NotifyBox(8000, "4K photo: SensorMode %d, capture %dx%d (12 / 4368x2202 = it worked)",
+                      MEM(0xef24 + 8), M[6], M[7]);
+            break;
+        }
+    }
+}
+
+static void k4_task()
+{
+    char buf[300];
+    msleep(500);
+    volatile uint32_t *r0 = k4_rec(0), *r5 = k4_rec(5);
+    const uint32_t *k = (const uint32_t *) K4_ROM_REC;
+    uint32_t tab = MEM(0x123c8 + 0x5c);
+    if (is_movie_mode() && lv && MEM(0x123c8 + 0xc) == K4_SEQ && k4_tab_ok(tab))
+    {
+        /* step 1, in movie 4K: keep Canon's row-11 timing values */
+        for (int t = 0; t < K4_TABS; t++)
+            for (int i = 0; i < 13; i++) k4_mov[t][i] = k4_row(tab, t)[i];
+        k4_tab_mov = tab;
+        k4_have_mov = 1;
+        og3_log("=== 4K MOVIE TIMING SAVED");
+        k4_log_rows("movie", tab);
+        k4_log_p("movie 4K");
+        k4_ps_mov = MEM(K4_PS_STORE + 0x18);
+        k4_rps_mov = MEM(K4_PS_STORE + 0x1c);
+        NotifyBox(8000, "4K timing saved (PSave %x/%x). Now photo M, 1x, select again.", k4_ps_mov, k4_rps_mov);
+        rawdump_running = 0;
+        return;
+    }
+    if (is_movie_mode() || !lv || !r0 || !r5)
+    {
+        NotifyBox(5000, "4K photo: photo mode M with LiveView on, then select again");
+        rawdump_running = 0;
+        return;
+    }
+    snprintf(buf, sizeof(buf), "=== 4K PHOTO ARM: gmt %x slot %d; slot0 %x %x %x %x %x; slot5 %x %x %x; ROM rec %x %x %x %x %x",
+             MEM(K4_GMT_PTR), MEM(MEM(K4_GMT_PTR) + 0x880), r0[0], r0[1], r0[2], r0[3], r0[4], r5[0], r5[1], r5[2],
+             k[0], k[1], k[2], k[3], k[4]);
+    og3_log(buf);
+    /* only the layout that was read from the ROM: slot 0 = photo 1x, the ROM record = 4K */
+    if (r0[0] != 0 || r0[2] != 1 || r0[4] != 0x10000 || k[0] != 1 || k[2] != 0xb || k[3] != 5 || k[4] != 0x10000 ||
+        memcmp((void *) K4_PATCH_A, k4_old_a, 8) || memcmp((void *) K4_PATCH_B, k4_old_b, 8) ||
+        memcmp((void *) K4_PATCH_C, k4_old_c, 4) ||
+        memcmp((void *) K4_PS_ADDR, k4_old_ps, 24))
+    {
+        og3_log("4K photo: not the expected record / code, nothing changed");
+        NotifyBox(6000, "4K photo: unexpected values, nothing changed (ML/LOGS/OG3.TXT)");
+        rawdump_running = 0;
+        return;
+    }
+    struct patch p[3] = {
+        { .addr = (uint8_t *) K4_PATCH_A, .old_values = k4_old_a, .new_values = k4_new_a, .size = 8,
+          .description = "rawdump 4K photo: LV rate 4", .is_instruction = 1 },
+        { .addr = (uint8_t *) K4_PATCH_B, .old_values = k4_old_b, .new_values = k4_new_b, .size = 8,
+          .description = "rawdump 4K photo: LV seq 11", .is_instruction = 1 },
+        /* size 4: ML compares the value itself (union), not a pointer (2026-12-02: err 8 every time) */
+        { .addr = (uint8_t *) K4_PATCH_C, .old_value = 0xf962f004, .new_value = 0xbf002000, .size = 4,
+          .description = "rawdump 4K photo: no FR Change", .is_instruction = 1 },
+    };
+    int err = apply_patches(p, 3);
+    snprintf(buf, sizeof(buf), "4K photo: code patch err %d, now %08x %08x", err, MEM(K4_PATCH_A + 4), MEM(K4_PATCH_B));
+    og3_log(buf);
+    if (err)
+    {
+        NotifyBox(6000, "4K photo: patch failed (other TEST armed? restart first)");
+        rawdump_running = 0;
+        return;
+    }
+    /* PSaveTiming: movie 4K's own values (saved in step 1), else the 4K row of the tables */
+    k4_log_p("photo before");
+    uint32_t ps = k4_ps_mov, rps = k4_rps_mov;
+    if ((!ps || !rps) && k4_tab_ok(tab))
+    {
+        ps = k4_row(tab, 2)[4];                         /* +0x410 ROD, rate 4 */
+        rps = k4_row(tab, 3)[4];                        /* +0x618 RPS, rate 4 */
+    }
+    if (!ps || !rps || ps > 0xffff || rps > 0xffff) { ps = 0x8ad; rps = 0x965; }   /* seen 2026-12-01 */
+    k4_new_ps[0] = 0x0d; k4_new_ps[1] = 0xb9;           /* cbnz r5, +4 */
+    k4_movw(k4_new_ps + 2, 5, ps);
+    k4_new_ps[6] = 0x0c; k4_new_ps[7] = 0xb9;           /* cbnz r4, +4 */
+    k4_movw(k4_new_ps + 8, 4, rps);
+    for (int i = 12; i < 24; i += 2) { k4_new_ps[i] = 0x00; k4_new_ps[i + 1] = 0xbf; }   /* nop */
+    struct patch pp = { .addr = (uint8_t *) K4_PS_ADDR, .old_values = k4_old_ps, .new_values = k4_new_ps,
+                        .size = 24, .description = "rawdump 4K photo: PSave 0 -> movie value", .is_instruction = 1 };
+    err = apply_patches(&pp, 1);
+    snprintf(buf, sizeof(buf), "4K photo: PSave patch err %d (%x / %x), now %08x %08x %08x", err, ps, rps,
+             MEM(K4_PS_ADDR - 2), MEM(K4_PS_ADDR + 2), MEM(K4_PS_ADDR + 6));
+    og3_log(buf);
+    if (err)
+    {
+        unpatch_memory(K4_PATCH_A);
+        unpatch_memory(K4_PATCH_B);
+        unpatch_memory(K4_PATCH_C);
+        NotifyBox(8000, "4K photo: no room for the PSave fix. Panel ISO to Canon/auto, restart, retry.");
+        rawdump_running = 0;
+        return;
+    }
+    k4_ps_patched = 1;
+    for (int i = 0; i < K4_REC_WORDS; i++) { k4_saved[0][i] = r0[i]; k4_saved[1][i] = r5[i]; }
+    /* timing tables: log photo's row 11, fill its zero entries from the movie copy */
+    k4_filled = 0;
+    if (k4_tab_ok(tab))
+    {
+        k4_log_rows("photo", tab);
+        if (k4_have_mov)
+        {
+            for (int t = 0; t < K4_TABS; t++)
+                for (int i = 0; i < 13; i++)
+                {
+                    volatile uint16_t *e = k4_row(tab, t) + i;
+                    if (*e == 0 && k4_mov[t][i] != 0 && k4_filled < K4_TABS * 13)
+                    {
+                        k4_fill_ptr[k4_filled] = e;
+                        k4_fill_old[k4_filled] = *e;
+                        k4_filled++;
+                        *e = k4_mov[t][i];
+                    }
+                }
+            snprintf(buf, sizeof(buf), "4K photo: %d zero timing entries filled from movie (movie T=%x, photo T=%x)",
+                     k4_filled, k4_tab_mov, tab);
+            og3_log(buf);
+        }
+        else
+            og3_log("4K photo: no movie timing saved (select this in movie 4K first)");
+        /* safety net: the rates Canon's lookup can give slot 0 (0, 2, 7) get rate 4's values */
+        int n0 = k4_filled;
+        static const int cols[3] = { 0, 2, 7 };
+        for (int t = 0; t < K4_TABS; t++)
+            for (int c = 0; c < 3; c++)
+            {
+                volatile uint16_t *row = k4_row(tab, t);
+                volatile uint16_t *e = row + cols[c];
+                if (*e == 0 && row[4] != 0 && k4_filled < K4_TABS * 13)
+                {
+                    k4_fill_ptr[k4_filled] = e;
+                    k4_fill_old[k4_filled] = *e;
+                    k4_filled++;
+                    *e = row[4];
+                }
+            }
+        snprintf(buf, sizeof(buf), "4K photo: %d entries of rates 0/2/7 filled from rate 4", k4_filled - n0);
+        og3_log(buf);
+    }
+    for (int i = 0; i < K4_REC_WORDS; i++) r0[i] = k[i];
+    r0[1] = 4;                                          /* 23.98 */
+    /* servo-AF photo slot goes through the same patched code: give it the same record */
+    k4_slot5 = (r5[0] == 0 && r5[2] == 1);
+    if (k4_slot5) { for (int i = 0; i < K4_REC_WORDS; i++) r5[i] = k[i]; r5[1] = 4; }
+    k4_armed = 1;
+    og3_log("4K photo ARMED: slot 0 = Canon 4K record, rate 4");
+    if (k4_have_mov)
+        NotifyBox(8000, "4K photo ARMED (%d timing fixes). Playback, then half-press back.", k4_filled);
+    else
+        NotifyBox(8000, "4K photo ARMED, no movie timing: expect the error. Playback, half-press.");
+    rawdump_running = 0;
+    k4_watch();
+}
+
+static void k4_disarm_task()
+{
+    char buf[200];
+    volatile uint32_t *r0 = k4_rec(0), *r5 = k4_rec(5);
+    int e1 = unpatch_memory(K4_PATCH_A), e2 = unpatch_memory(K4_PATCH_B);
+    unpatch_memory(K4_PATCH_C);
+    if (k4_ps_patched) { unpatch_memory(K4_PS_ADDR); k4_ps_patched = 0; }
+    if (r0) for (int i = 0; i < K4_REC_WORDS; i++) r0[i] = k4_saved[0][i];
+    if (r5 && k4_slot5) for (int i = 0; i < K4_REC_WORDS; i++) r5[i] = k4_saved[1][i];
+    for (int i = 0; i < k4_filled; i++) *k4_fill_ptr[i] = k4_fill_old[i];
+    k4_filled = 0;
+    k4_armed = 0;
+    snprintf(buf, sizeof(buf), "=== 4K PHOTO DISARM: unpatch %d %d, slot0 seq %d", e1, e2, r0 ? (int) r0[2] : -1);
+    og3_log(buf);
+    NotifyBox(6000, "4K photo off. Playback + half-press back (or restart).");
+    rawdump_running = 0;
+}
+
+/* READ-ONLY (2026-12-02, research_movie_lossless.md): why lossless encodes hang in movie mode.
+ * Logs ALGSMGR (am = *0x5a20) levels +0xec/+0xf0, parked request +0x100, prohibit +0x150, ring
+ * bases +0x154/+0x1e4, size +0x274, count/required +0x394/+0x398 every 100 ms for 90 s, one line
+ * per change, to ML/LOGS/ALGS.TXT. Switch photo -> movie FHD -> movie 4K -> photo meanwhile. */
+static int algs_running = 0;
+static void algs_task()
+{
+    static const int off[9] = { 0xec, 0xf0, 0x100, 0x150, 0x154, 0x1e4, 0x274, 0x394, 0x398 };
+    uint32_t last[9] = { 0 };
+    int last_mode = -1;
+    char buf[240];
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/ALGS.TXT");
+    if (f) { my_fprintf(f, "=== ALGSMGR log: ec f0 100 150 154 1e4 274 394 398\n"); FIO_CloseFile(f); }
+    for (int t = 0; t < 900 && algs_running; t++)
+    {
+        uint32_t am = MEM(0x5a20);
+        if (!(am > 0x1000 && am < 0x60000000 && !(am & 3))) { msleep(100); continue; }
+        uint32_t v[9];
+        int changed = 0;
+        for (int i = 0; i < 9; i++) { v[i] = MEM(am + off[i]); if (v[i] != last[i]) changed = 1; }
+        int mode = (is_movie_mode() << 8) | (lv << 4) | (MEM(0x123c8 + 0xc) & 0xf);
+        if (changed || mode != last_mode || t == 0)
+        {
+            snprintf(buf, sizeof(buf), "%d.%d s movie %d lv %d seq %d | %x %x %x %x | %x %x %x | %d %d\n",
+                     t / 10, t % 10, is_movie_mode(), lv, MEM(0x123c8 + 0xc),
+                     v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+            f = FIO_CreateFileOrAppend("ML/LOGS/ALGS.TXT");
+            if (f) { my_fprintf(f, "%s", buf); FIO_CloseFile(f); }
+            for (int i = 0; i < 9; i++) last[i] = v[i];
+            last_mode = mode;
+        }
+        msleep(100);
+    }
+    algs_running = 0;
+    NotifyBox(4000, "Encoder log done (ML/LOGS/ALGS.TXT)");
+}
+
+static MENU_SELECT_FUNC(algs_start)
+{
+    if (algs_running) { algs_running = 0; return; }
+    algs_running = 1;
+    task_create("algs_log", 0x1e, 0x1000, algs_task, 0);
+    NotifyBox(5000, "Encoder log ON for 90 s: photo, movie FHD, movie 4K, back to photo.");
+}
+
+static MENU_UPDATE_FUNC(algs_update)
+{
+    MENU_SET_VALUE(algs_running ? "RUNNING" : "OFF");
+}
+
+/* one-button tests (mlv_lite "M50 Tests" menu, 2026-12-02): exported for mlv_lite's WEAK_FUNC */
+int rawdump_k4_go()
+{
+    if (rawdump_running) return -1;
+    rawdump_running = 1;
+    task_create("k4_task", 0x1e, 0x2000, k4_armed ? k4_disarm_task : k4_task, 0);
+    return 1;
+}
+
+int rawdump_k4_state()      /* 0 nothing, 1 movie 4K timing saved, 2 armed in photo mode */
+{
+    return k4_armed ? 2 : k4_have_mov ? 1 : 0;
+}
+
+int rawdump_algs_go()
+{
+    if (algs_running) return 1;
+    algs_running = 1;
+    task_create("algs_log", 0x1e, 0x1000, algs_task, 0);
+    return 1;
+}
+
+static MENU_SELECT_FUNC(k4_start)
+{
+    if (rawdump_running) return;
+    rawdump_running = 1;
+    task_create("k4_task", 0x1e, 0x2000, k4_armed ? k4_disarm_task : k4_task, 0);
+}
+
+static MENU_UPDATE_FUNC(k4_update)
+{
+    MENU_SET_VALUE(k4_armed ? "ARMED" : "OFF");
+}
+
 static struct menu_entry rawdump_menu[] =
 {
+    {
+        .name   = "Open Gate 3x3 rows",
+        .priv   = &ogp_rows_sel,
+        .max    = 1,
+        .choices = CHOICES("1164 (movie 3x3 copy)", "1370 (full 3:2)"),
+        .help   = "For Quick setup TEST Open Gate 3x3. 1164: Canon's own movie 3x3 numbers in photo",
+        .help2  = "mode (safest first try). 1370: the whole sensor height. Set it before arming.",
+    },
+    {
+        .name   = "Short 1x (TEST)",
+        .select = s1_start,
+        .update = s1_update,
+        .help   = "OFF for now: rebooted the camera on 2026-12-01 (the sensor kept 838 rows).",
+        .help2  = "Comes back once the send log shows how to change the sensor's row count.",
+    },
+    {
+        .name   = "Short 1x rows",
+        .priv   = &s1_rows_sel,
+        .max    = 1,
+        .choices = CHOICES("500 (up to 96 fps)", "600 (up to 80 fps)"),
+        .help   = "Height of the Short 1x readout. Canon's 1x reads 838 rows (max 59.94 fps).",
+    },
+    {
+        .name   = "Encoder buffer log",
+        .select = algs_start,
+        .update = algs_update,
+        .help   = "Read-only, 90 s: logs the lossless encoder's buffers while you switch photo,",
+        .help2  = "movie FHD, movie 4K, photo (ML/LOGS/ALGS.TXT). Changes nothing.",
+    },
+    {
+        .name   = "4K readout in photo (TEST)",
+        .select = k4_start,
+        .update = k4_update,
+        .help   = "1) Movie mode, Canon size 4K: select (saves 4K timing). 2) Photo M, 1x: select,",
+        .help2  = "then Playback + half-press: 4368x2202 1:1 in photo mode. Freeze: battery pull.",
+    },
+    {
+        .name   = "Tall 5x (TEST)",
+        .select = t5_start,
+        .update = t5_update,
+        .help   = "Photo M, MF, in 5x. Select, then magnify out to 1x and back to 5x: a taller 1:1",
+        .help2  = "band (rows below). May freeze: battery pull. Select again or restart undoes it.",
+    },
+    {
+        .name   = "Tall 5x rows",
+        .priv   = &t5_rows_sel,
+        .max    = 2,
+        .choices = CHOICES("1350", "1440 (2560x1440 16:9)", "720 (48 fps)"),
+        .help   = "Height of the Tall 5x band. Canon's 5x reads 1202 rows (max 29.97 fps).",
+        .help2  = "Taller bands lower the top fps (1440: ~25), 720 allows 48 fps (2560x720).",
+    },
+    {
+        .name   = "Sensor send log (TEST)",
+        .select = sl_start,
+        .update = sl_update,
+        .help   = "1st select: log every sensor list Canon sends. Then each select writes the log",
+        .help2  = "to ML/LOGS/SENDLOG.TXT. Restart removes it.",
+    },
+    {
+        .name   = "Sensor info dump (read)",
+        .select = ogi_start,
+        .help   = "READ-ONLY. Saves memory + sensor setup of the current LiveView mode to ML/LOGS.",
+        .help2  = "Select once in each mode (photo 1x, photo 5x, movie FHD, movie 4K).",
+    },
+    {
+        .name   = "High-fps readout (TEST)",
+        .select = hfr_start,
+        .update = hfr_update,
+        .help   = "Photo M, 1x. Each select: 120 -> 100 -> OFF. Then leave LV and come back",
+        .help2  = "(Playback, half-press). Canon gets the HFR readout. May freeze: battery pull.",
+    },
+    {
+        .name   = "ISO register finder (read)",
+        .select = isof_start,
+        .help   = "READ-ONLY, 60 s: logs every sensor-list word that changes while you step",
+        .help2  = "Canon ISO 100..3200 (INFO for Canon's screen). ML/LOGS/ISOFIND.TXT",
+    },
+    {
+        .name   = "1x crop (TEST)",
+        .select = x1_start,
+        .update = x1_update,
+        .help   = "Photo M. 1st select: hook in. Then MF, 5x, back to 1x, select again = swap ON,",
+        .help2  = "leave LV and come back: 1x should read the 5x 1:1 sensor area. Restart undoes.",
+    },
+    {
+        .name   = "5x framing snapshot",
+        .select = x5snap_start,
+        .help   = "In 5x, point at something detailed, select, close the menu. Saves Canon's view +",
+        .help2  = "the raw band to ML/LOGS so the PC can line them up. Read only, safe.",
+    },
+    {
+        .name   = "Open Gate 3x3 ARM (TEST)",
+        .select = ogp_start,
+        .help   = "Photo M in LiveView. Photo LV reads 1 row in 3 over the full 3:2 sensor (1370 rows).",
+        .help2  = "Then Playback and half-press back: it finishes by itself. May hang: pull the battery.",
+    },
+    {
+        .name   = "Open Gate 3x3 GO (after LV restart)",
+        .select = ogp_go_start,
+        .help   = "Runs by itself after ARM + leaving/re-entering LV. Manual retry here.",
+        .help2  = "Measures the frame length, tries TG rows live, undoes it if LV stalls.",
+    },
+    {
+        .name   = "Open Gate 3x3 DISARM",
+        .select = ogp_disarm_start,
+        .help   = "Undo the Open Gate 3x3 test (or just reboot). Then leave LV and come back.",
+    },
     {
         .name   = "Sensor mode info (read)",
         .select = smi_start,

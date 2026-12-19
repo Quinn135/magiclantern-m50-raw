@@ -32,10 +32,23 @@
 //   0x300 padding
 //   0x400 per L2 table (0x400 aligned) // need one per 1MB region containing remaps
 // sizeof(struct mmu_L2_page_info)
-static uint8_t generic_mmu_space[MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
-                                 + 0x300 + MMU_L2_TABLE_SIZE
-                                 + sizeof(struct mmu_L2_page_info)]
-               __attribute__((aligned(0x10000)));
+// How many 64kB ROM pages can be remapped at once (each needs its own L2 table + info in the
+// worst case). M50: the Open Gate 3x3 test patches two pages (0xe19e0000 sensor/TG lists,
+// 0xe0f70000 capture table) and the build had room for one (E_PATCH_BAD_MMU_PAGE, 2026-11-29).
+// M50: 3 pages here made the camera hang at boot (black screen, green LED on, 2026-11-29).
+// Cause (2026-11-30, M50 1.1.0 cstart at 0xe0040130): Canon's user_mem is 0x114920 bytes, ML's
+// whole image + .bss is taken from it, and boot-d678.c spins forever if less than
+// MINIMUM_USER_MEM_LEFT (0x80010) is left. 1 page left ~0x91000; 3 pages ~0x70800 -> hang.
+// The space now sits at the very end of .bss (section .bss.mmu_tail, see magiclantern.lds.S),
+// which stopped it pushing ~45k of other .bss past a 64k boundary. Check the headroom with
+// contrib/m50/memcheck.sh before trying a build on the camera.
+#ifndef ML_MMU_REMAP_PAGES
+#define ML_MMU_REMAP_PAGES 1
+#endif
+static uint8_t generic_mmu_space[ML_MMU_REMAP_PAGES * MMU_PAGE_SIZE + MMU_L1_TABLE_SIZE
+                                 + 0x300 + ML_MMU_REMAP_PAGES * MMU_L2_TABLE_SIZE
+                                 + ML_MMU_REMAP_PAGES * sizeof(struct mmu_L2_page_info)]
+               __attribute__((aligned(0x10000), section(".bss.mmu_tail")));
 #endif
 
 #include "platform/mmu_patches.h"

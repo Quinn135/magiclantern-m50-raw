@@ -634,9 +634,14 @@ int FIO_ReadFile( FILE* stream, void* ptr, size_t count )
         /* there's a lot of existing code (e.g. mlv_play) that's hard to refactor */
         /* workaround: allocate DMA memory here (for small buffers only)
          * code that operates on large buffers should be already correct */
-        if (!streq(get_current_task_name(), "run_test"))
+        /* once per task: mlv_play hit this on every read (3367 console lines in one M50 session,
+         * each one a card write) */
+        static const char *warned_task = 0;
+        const char *tn = get_current_task_name();
+        if (!streq(tn, "run_test") && (!warned_task || !streq(warned_task, tn)))
         {
-            printf("fixme: please use fio_malloc (in %s)\n", get_current_task_name());
+            printf("fixme: please use fio_malloc (in %s)\n", tn);
+            warned_task = tn;
         }
         ASSERT(count <= 8192);
         void * ubuf = fio_malloc(count);

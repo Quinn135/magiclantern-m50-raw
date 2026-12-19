@@ -854,6 +854,27 @@ int focus_box_get_raw_crop_offset(int* delta_x, int* delta_y)
     /* are we in x5/x10 zoom mode? */
     if (lv && lv_dispsize > 1)
     {
+        #ifdef CONFIG_M50
+        /* No zoom-position registers known on DIGIC 8. Measured on the camera (5x snapshot,
+         * template match, corr 0.96): in the 4288x1202 x5 band (active from x 88), Canon's
+         * 720x480 view covers raw x 2677..3880, y 213..1015 (1.67 raw px per view px),
+         * i.e. its centre is 1090 px right of the band centre, 4 px above it.
+         * Measured with the zoom box at its default position only. */
+        if (lv_dispsize == 5 && raw_info.width > 4000)
+        {
+            int here_x = 2677 + 1203 / 2;
+            int here_y = 213 + 802 / 2;
+            *delta_x = (raw_info.active_area.x1 + raw_info.jpeg.width / 2) - here_x;
+            *delta_y = (raw_info.active_area.y1 + raw_info.jpeg.height / 2) - here_y;
+            *delta_x &= ~7;     /* recording window x must stay a multiple of 8 */
+            *delta_y &= ~1;     /* and y even (Bayer phase) */
+            return 1;
+        }
+        *delta_x = 0;
+        *delta_y = 0;
+        return 0;
+        #endif
+
         #ifdef CONFIG_5D3
         /* might be generic, need to check */
         uint32_t is_centered_zoom_mode = shamem_read(0xc0f383d4) & 

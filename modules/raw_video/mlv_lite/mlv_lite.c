@@ -166,6 +166,21 @@ static CONFIG_INT("raw.h264.proxy", h264_proxy_menu, 0);
 static CONFIG_INT("raw.sync_beep", sync_beep, 1);
 
 static CONFIG_INT("raw.output_format", output_format, 3);
+/* M50 status banner at the top of LiveView, see raw_banner_draw() */
+static CONFIG_INT("raw.banner", raw_banner, 1);
+/* M50: outline of the recorded area on Canon's LiveView, see rec_frame_draw() */
+static CONFIG_INT("raw.frame.outline", raw_frame_outline, 1);
+static CONFIG_INT("raw.banner.expo", raw_banner_expo, 1);
+/* M50 on-screen panel, see panel_key(): 0 off, 1 M.Fn opens it, 2 always shown */
+static CONFIG_INT("raw.panel", raw_panel, 1);
+/* timelapse: keep 1 sensor frame every N ms; the clip still says 23.976 so it plays back fast */
+static CONFIG_INT("raw.timelapse", raw_timelapse, 0);
+static const int timelapse_ms[] = { 0, 500, 1000, 2000, 3000, 5000, 10000, 15000, 30000, 60000 };
+#define TIMELAPSE_CHOICES "OFF", "1 frame / 0.5 s", "1 frame / 1 s", "1 frame / 2 s", "1 frame / 3 s", "1 frame / 5 s", "1 frame / 10 s", "1 frame / 15 s", "1 frame / 30 s", "1 frame / 60 s"
+#define TIMELAPSE_MS (raw_timelapse > 0 && raw_timelapse < (int) COUNT(timelapse_ms) ? timelapse_ms[raw_timelapse] : 0)
+static int timelapse_next_ms = 0;
+/* M50: lossless (CRX) in movie mode is a test: Canon's H.264 path may share the encoder engine */
+static CONFIG_INT("raw.lossless.movie", lossless_movie, 0);
 
 /* record from photo-mode LiveView too (M50: Open Gate 3:2 = full sensor, 2096x838) */
 static CONFIG_INT("raw.photo.lv", allow_photo_lv, 0);
@@ -186,16 +201,41 @@ static volatile int photo_lv_alloc = 0;
 #define M50_TIMER_B_23976 0x617
 #define M50_TIMER_B_29970 0x4df
 
-/* 0 = 23.976p, 1 = 29.97p, 2 = off (Canon 59.94, every 2nd frame recorded) */
+/* 0 = 23.976p, 1 = 29.97p, 2 = off (Canon 59.94, every 2nd frame recorded), then more rates.
+ * Frame = timer B + 1 lines of timer A + 1 = 722 ticks of 27 MHz: B = 27e6 / 722 / fps - 1.
+ * That gives exactly Canon's own 0x617 (23.976), 0x4df (29.97) and 0x26f (59.94).
+ * 1x photo LV (3x5) natively runs 59.94, so 50/59.94 are real high-speed RAW; x5 (1:1,
+ * 1202 lines) natively runs 29.97 and cannot go faster: there the rate is capped at Canon's. */
 static CONFIG_INT("raw.photo.lv.fps", photo_lv_fps, 0);
+#define PHOTO_LV_FPS_OFF 2
+/* 72 / 80 / 96 (2026-12-01): only with fewer rows than Canon's 838 (rawdump "Short 1x"), see
+ * photo_lv_timer_b_now(); otherwise capped at 59.94 */
+static const int      photo_lv_fps_x1000[] = { 23976, 29970, 0, 25000, 24000, 50000, 59940, 48000, 20000, 15000, 12000, 72000, 80000, 96000 };
+static const uint16_t photo_lv_timer_b[]   = { 0x617, 0x4df, 0, 0x5d7, 0x615, 0x2eb, 0x26f, 0x30a, 0x74d, 0x9bc, 0xc2b, 0x206, 0x1d2, 0x185 };
+#define PHOTO_LV_FPS_IDX COERCE(photo_lv_fps, 0, (int) COUNT(photo_lv_timer_b) - 1)
 
 static volatile int timer_a_changes = 0;
 static volatile uint32_t last_timer_a = 0;
 
 static int photo_lv_24p()
 {
-    return PHOTO_LV_LAZY_ALLOC && allow_photo_lv && raw_video_enabled && lv && photo_lv_fps < 2 &&
+    /* only the readouts we measured: seq 1 (photo 1x) and 13 (x5). Others (the rawdump high-fps
+     * test hands Canon seq 6 = HFR) keep Canon's own timers */
+    uint32_t seq = *(volatile uint32_t *) (0x123c8 + 0xc);
+    /* SetTgParam copies the readout it is handed (b + 0xc) to ctrl + 0x60: check that one too,
+     * so a readout swapped in by rawdump is seen even if + 0xc still says 1 */
+    uint32_t seq_tg = *(volatile uint32_t *) (0x123c8 + 0x60);
+    return PHOTO_LV_LAZY_ALLOC && allow_photo_lv && raw_video_enabled && lv && photo_lv_fps != PHOTO_LV_FPS_OFF &&
+           (seq == 1 || seq == 13) && seq_tg != 6 &&
            *(volatile uint32_t *) M50_FPS_TIMER_A == M50_PHOTO_LV_TIMER_A;
+}
+
+static int photo_lv_timer_b_now();
+/* timer B we ask for; photo_lv_timer_b_now() caps it at the readout's native speed */
+static int photo_lv_timer_b_want()
+{
+    int b = photo_lv_timer_b[PHOTO_LV_FPS_IDX];
+    return b ? b : M50_TIMER_B_23976;
 }
 
 /* Timer B alone left Canon's exposure kicks at 60p (dark band at the bottom at low ISO).
@@ -239,13 +279,24 @@ static uint32_t photo_lv_orig[5];
 static CONFIG_INT("raw.photo.lv.angle2", photo_lv_shutter, 0);
 static const int photo_lv_angle_x10[] = { 0, 450, 900, 1200, 1440, 1728, 1800, 2160, 2700, 3450 };
 
+static int photo_lv_min_ac();
+
 static int photo_lv_shutter_lines()
 {
     if (!photo_lv_shutter) return 0;
     int angle_x10 = photo_lv_angle_x10[COERCE(photo_lv_shutter, 0, COUNT(photo_lv_angle_x10) - 1)];
-    int vsize = photo_lv_vsize[photo_lv_fps ? 1 : 0];
+    int vsize = photo_lv_timer_b_now() + 1;     /* frame length in lines */
     int lines = (vsize * angle_x10 + 1800) / 3600;
+    lines = MAX(lines, photo_lv_min_ac());      /* shorter would leave a black band at the bottom */
     return COERCE(lines, 1, vsize - 38);
+}
+
+/* shutter angle actually used (x10), after the floor above; 0 = Canon (auto) */
+static int photo_lv_angle_used_x10()
+{
+    int ac = photo_lv_shutter_lines();
+    if (!ac) return 0;
+    return ac * 3600 / (photo_lv_timer_b_now() + 1);
 }
 
 /* EXPERIMENT (FRAMEDAT shutter/aperture/ISO sweeps, photo LV 60p): FrameData fd[3] tracks
@@ -278,29 +329,91 @@ static void photo_lv_expcode_step()
 #define M50_VD_SEQ_RATE    (0x123c8 + 2)
 #define M50_VD_PHOTO_60P   0x26f
 static volatile uint16_t *photo_lv_tab_entry = 0;
+static uint16_t photo_lv_tab_orig = 0;
 
+/* never faster than the row Canon runs (x5 readout needs ~1250 lines = max ~30 fps) */
+static int photo_lv_timer_b_now()
+{
+    int b = photo_lv_timer_b_want();
+    if (photo_lv_tab_entry)
+    {
+        int floor = photo_lv_tab_orig;
+        /* x5 with a band height other than Canon's 1202 (rawdump "Tall 5x", 2026-12-01): Canon's
+         * own floor is rows + 45 line periods (0x4df = 1202 + 45), so use that for the real height:
+         * taller bands get a slower floor, shorter ones a faster one (720 rows -> 48 fps). */
+        if (lv_dispsize > 1 && raw_info.width > 4000 && raw_info.height >= 400 && raw_info.height != 1202)
+            floor = raw_info.height + 45;
+        /* 1x with fewer rows than Canon's 838 (rawdump "Short 1x"): Canon's own 60p frame is
+         * 0x26f line periods for 838 rows; scale that, plus a margin (500 rows -> ~96 fps) */
+        if (lv_dispsize == 1 && raw_info.width > 0 && raw_info.width < 3000 && raw_info.height >= 200 && raw_info.height < 838)
+            floor = raw_info.height * M50_VD_PHOTO_60P / 838 + 12;
+        if (floor > b) b = floor;
+    }
+    return b;
+}
+static uint32_t photo_lv_tab_key = 0;   /* (mode << 16) | rate of the patched row */
+
+/* The 1x photo row is seq mode 1, rate 0 (0x26f). Other photo-LV readouts (x5 zoom = SensorMode 13,
+ * same timer A 0x2d1 per the ROM TG lists, 0x4b4 capture lines) use another row: patch whichever
+ * row Canon is using now, but only if its value is a plausible faster-than-24p frame length, and
+ * put back exactly what was there. */
 static void photo_lv_table_step()
 {
     if (photo_lv_24p())
     {
+        uint32_t mode = *(volatile uint32_t *) M50_VD_SEQ_MODE;
+        uint32_t rate = *(volatile uint16_t *) M50_VD_SEQ_RATE;
+        /* seq mode 13 is the x5 1:1 readout; the rawdump "1x crop" test runs it at 1x too */
+        int zoomed = lv_dispsize > 1 || mode == 13;
+        /* at 1x the measured 1x row stays patched whatever the seq mode reads (as before);
+         * only a zoomed readout, or leaving one, re-picks the row */
+        if (photo_lv_tab_entry && photo_lv_tab_key != ((mode << 16) | rate) &&
+            (zoomed || photo_lv_tab_key != ((1 << 16) | 0)))
+        {
+            /* readout changed (1x <-> x5): give the old row back, then find the new one */
+            *photo_lv_tab_entry = photo_lv_tab_orig;
+            photo_lv_tab_entry = 0;
+        }
         if (!photo_lv_tab_entry)
         {
             uint32_t tab = *(volatile uint32_t *) M50_VD_TABLE_PTR;
-            if (tab > 0x1000 && tab < 0x60000000 && !(tab & 1) &&
-                *(volatile uint32_t *) M50_VD_SEQ_MODE == 1 && *(volatile uint16_t *) M50_VD_SEQ_RATE == 0)
+            /* x5 zoom reports seq mode 13, rate 2 (2026-11-28 log: timer B stayed 0x4df, 29.97 fps) */
+            if (tab > 0x1000 && tab < 0x60000000 && !(tab & 1) && mode <= 15 && rate <= 12)
             {
-                volatile uint16_t *e = (volatile uint16_t *) (tab + 1 * 0x1a);
-                if (*e == M50_VD_PHOTO_60P)
+                volatile uint16_t *e = (volatile uint16_t *) (tab + mode * 0x1a + rate * 2);
+                uint16_t v = *e;
+                /* other rows only in zoomed LV (x5): at 1x keep exactly the measured 1x patch, so a
+                 * transient seq mode during an LV transition never gets a row patched */
+                if ((mode == 1 && rate == 0) ? (v == M50_VD_PHOTO_60P)
+                                             : (zoomed && v >= 0x200 && v < 0x2000))
+                {
                     photo_lv_tab_entry = e;
+                    photo_lv_tab_orig = v;
+                    photo_lv_tab_key = (mode << 16) | rate;
+                    if (mode != 1 || rate != 0)
+                        printf("Photo LV: VD table row %d rate %d = %x, patched for 24p\n", mode, rate, v);
+                }
+                else if (zoomed)
+                {
+                    /* once per row: what Canon has there (x5 takes stayed at 29.97, 2026-11-28) */
+                    static uint32_t logged_key = 0xFFFFFFFF;
+                    if (logged_key != ((mode << 16) | rate))
+                    {
+                        logged_key = (mode << 16) | rate;
+                        printf("Photo LV: x%d VD table %x row %d rate %d = %x, not patched (row 1: %x %x %x)\n",
+                               lv_dispsize, tab, mode, rate, v,
+                               ((volatile uint16_t *) (tab + 0x1a))[0], ((volatile uint16_t *) (tab + 0x1a))[1], ((volatile uint16_t *) (tab + 0x1a))[2]);
+                    }
+                }
             }
         }
         if (photo_lv_tab_entry)
-            *photo_lv_tab_entry = photo_lv_fps ? M50_TIMER_B_29970 : M50_TIMER_B_23976;
+            *photo_lv_tab_entry = photo_lv_timer_b_now();
     }
     else if (photo_lv_tab_entry)
     {
-        /* photo row only, harmless to restore in any mode */
-        *photo_lv_tab_entry = M50_VD_PHOTO_60P;
+        /* back to Canon's own value for that row */
+        *photo_lv_tab_entry = photo_lv_tab_orig;
         photo_lv_tab_entry = 0;
     }
 }
@@ -310,17 +423,227 @@ static void photo_lv_table_step()
 static void photo_lv_angle_step()
 {
     int ac = photo_lv_shutter_lines();
-    if (!ac) return;
     uint32_t fd = *(volatile uint32_t *) M50_FRAMEDATA_PTR;
-    if (fd >= 0x1000 && fd < 0x60000000 && !(fd & 1))
+    if (!(fd >= 0x1000 && fd < 0x60000000 && !(fd & 1))) return;
+    if (ac)
+    {
         ((volatile uint16_t *) fd)[4] = ac;
+        return;
+    }
+    /* Canon (auto): keep Canon's exposure, only lengthen one too short for the recorded area
+     * (Canon's 60p AE sits at 300 lines = 1/125: M30-2035 was black on its last row) */
+    int floor = photo_lv_min_ac();
+    int cap = photo_lv_timer_b_now() + 1 - 38;
+    if (floor > cap) floor = cap;
+    uint16_t cur = ((volatile uint16_t *) fd)[4];
+    if (floor > 0 && cur > 0 && cur < floor)
+        ((volatile uint16_t *) fd)[4] = floor;
+}
+
+/* 4K movie mode at a lower frame rate (TEST, 2026-12-01). Canon's 4K movie readout (seq 11 ->
+ * SensorMode 12, timer A 0x1c5) is the biggest 1:1 area the sensor sends: 4368x2202. Movie mode
+ * records uncompressed only, too much for the card at 23.98, but at 10-15 fps a tall 1:1 crop
+ * (e.g. 2560x1440 10-bit, 4.6 MB/frame) fits. Same mechanism as photo LV: patch the VD table row
+ * Canon uses (row 11: 0x9b0 at 23.98, 0x94a at 25) so Canon itself programs the longer frame,
+ * and set timer B; the row goes back as soon as the readout or the setting changes. */
+static CONFIG_INT("raw.movie4k.fps", movie4k_fps, 0);
+static const int movie4k_fps_x1000[] = { 0, 15000, 12000, 10000, 20000 };
+#define M50_4K_TIMER_A 0x1c5
+#define M50_4K_SEQ 11
+static volatile uint16_t *m4k_entry = 0;
+static uint16_t m4k_orig = 0;
+static int m4k_b = 0;                       /* timer B we run now, 0 = Canon's */
+/* 2026-12-01 (M01-1808, 15 fps): every other frame came out nearly empty (pink after WB). Canon's
+ * other row-11 timings are line counts sized for its 0x9b0-line frame: +0x208 0x7ae, +0x410 0x8ad
+ * (PSave in, "ROD"), +0x618 0x965 (PSave out, "RPS"). Moved later by the lines we add. Canon reads
+ * them when LiveView starts (Playback and back after picking the preset). */
+/* 2026-12-01: the pink frames (M01-1804/1808) were all taken without a LiveView restart after
+ * the patch: the TG ran 15 fps but the sensor kept its own 24 fps frame (CMOS frame length and
+ * shutter are programmed by Canon from this table only when LiveView starts). The patch stays
+ * while LiveView is off (no vsync), so Playback + half-press makes Canon program 15 fps itself.
+ * m4k_ready = LiveView restarted since the patch (vsync gap). */
+static int m4k_ready = 0, m4k_left = 0;
+static volatile uint16_t *m4k_ps[3];
+static uint16_t m4k_ps_orig[3];
+static const int m4k_ps_off[3] = { 0x208, 0x410, 0x618 };
+
+static int movie4k_readout()
+{
+    return is_movie_mode() && lv &&
+           *(volatile uint32_t *) M50_VD_SEQ_MODE == M50_4K_SEQ &&
+           *(volatile uint32_t *) M50_FPS_TIMER_A == M50_4K_TIMER_A;
+}
+
+/* 12 fps by Canon's own frame multiplier (2026-12-02, research_pink.md): e00da408 computes the
+ * frame length as table x N, N = byte [0x123c8], N in {1,2,4,..}; Canon's per-frame code then
+ * programs the sensor from it. N = 2 on 4K 23.976 = 11.988 fps, no table patch, no timer write
+ * (the table/timer way gave pink frames).
+ * Camera test 2026-12-02: writing N into RAM (FrameData byte 14 and [0x123c8]) did nothing, timer B
+ * stayed 0x9b0 across FHD -> 4K: SetTgParam (e00da8b4) gets a fresh FrameData from its caller
+ * (e0084f68, message +4) and copies its byte 14 into [0x123c8] at e00da8f0/f2, then computes the
+ * frame. So patch that copy: "ldrb r0,[r7,#14]" -> "movs r0,#2" (MMU, one 64 KB page, undone by
+ * unpatch / restart). Active only in movie mode with this preset; FHD LiveView runs x2 meanwhile. */
+#define M4K_N_INSN      0xe00da8f0
+#define M4K_N_INSN_OLD  0x70287bb8              /* ldrb r0,[r7,#14]; strb r0,[r5,#0] */
+#define M4K_N_INSN_NEW  0x70282002              /* movs r0,#2;       strb r0,[r5,#0] */
+static int m4k_n_on = 0, m4k_n_failed = 0;
+
+static void m4k_n_restore()
+{
+    if (!m4k_n_on) return;
+    int err = unpatch_memory(M4K_N_INSN);
+    if (*(volatile uint8_t *) 0x123c8 == 2) *(volatile uint8_t *) 0x123c8 = 1;
+    printf("4K movie: x2 frame patch removed (err %d)\n", err);
+    m4k_n_on = 0;
+}
+
+static void m4k_n_step()
+{
+    if (!m4k_n_on)
+    {
+        if (m4k_n_failed) return;
+        uint32_t cur = *(volatile uint32_t *) M4K_N_INSN;
+        if (cur != M4K_N_INSN_OLD)
+        {
+            m4k_n_failed = 1;
+            printf("4K movie: SetTgParam code is %x, not %x: x2 frame not applied\n", cur, M4K_N_INSN_OLD);
+            return;
+        }
+        struct patch p = {
+            .addr = (uint8_t *) M4K_N_INSN,
+            .old_value = M4K_N_INSN_OLD,
+            .new_value = M4K_N_INSN_NEW,
+            .size = 4,
+            .description = "mlv_lite: 4K movie x2 frame (12 fps)",
+            .is_instruction = 1,
+        };
+        int err = apply_patches(&p, 1);
+        if (err)
+        {
+            m4k_n_failed = 1;
+            printf("4K movie: x2 frame patch failed (err %d): no free MMU page (ML ISO on?)\n", err);
+            return;
+        }
+        m4k_n_on = 1;
+        m4k_ready = 0;
+        printf("4K movie: x2 frame patch on (SetTgParam now takes N = 2)\n");
+    }
+    *(volatile uint8_t *) 0x123c8 = 2;      /* Canon's other frame calculations read it too */
+    int b = *(volatile uint32_t *) M50_FPS_TIMER_B;
+    if (!m4k_ready && b >= 0xe00)
+    {
+        m4k_ready = 1;
+        printf("4K movie: Canon runs the doubled frame, timer B %x\n", b);
+    }
+    m4k_b = m4k_ready ? b : 0;
+}
+
+static void movie4k_step()
+{
+    int on = movie4k_fps && raw_video_enabled;
+    if (!on)
+    {
+        if (m4k_entry)
+        {
+            *m4k_entry = m4k_orig;
+            for (int i = 0; i < 3; i++) if (m4k_ps[i]) { *m4k_ps[i] = m4k_ps_orig[i]; m4k_ps[i] = 0; }
+            printf("4K movie: VD row back to %x\n", m4k_orig);
+            m4k_entry = 0;
+        }
+        m4k_n_restore();
+        m4k_b = 0;
+        m4k_ready = m4k_left = 0;
+        return;
+    }
+    if (!movie4k_readout())
+    {
+        /* another readout (Canon movie size FHD, photo mode): keep the 4K row patched, so the
+         * next 4K LiveView start programs the sensor from it (2026-12-01: a pause without a
+         * readout change, e.g. ML's clip player, does not re-program it: pink frames) */
+        if (m4k_entry && !m4k_left) { m4k_left = 1; printf("4K movie: left 4K, row 11 stays %x\n", *m4k_entry); }
+        /* keep the multiplier through Canon movie size FHD -> 4K (if Canon only takes it at LV
+         * start); give it back when leaving movie mode */
+        if (m4k_n_on) { if (!is_movie_mode()) m4k_n_restore(); m4k_ready = 0; }
+        m4k_b = 0;
+        return;
+    }
+    int f = movie4k_fps_x1000[COERCE(movie4k_fps, 0, COUNT(movie4k_fps_x1000) - 1)];
+    if (f == 12000)
+    {
+        if (m4k_entry) { *m4k_entry = m4k_orig; m4k_entry = 0; m4k_left = 0; }
+        m4k_n_step();
+        return;
+    }
+    m4k_n_restore();
+    int want = (int)(27000000000LL / ((M50_4K_TIMER_A + 1) * (int64_t) f)) - 1;
+    if (m4k_entry && m4k_left)
+    {
+        m4k_left = 0;
+        m4k_ready = (*m4k_entry == want);
+        printf("4K movie: 4K LiveView started from row 11 = %x, timer B %x: %s\n", *m4k_entry,
+               *(volatile uint32_t *) M50_FPS_TIMER_B, m4k_ready ? "Canon programs it (ready)" : "other rate, not ready");
+    }
+    if (!m4k_entry)
+    {
+        uint32_t tab = *(volatile uint32_t *) M50_VD_TABLE_PTR;
+        uint32_t rate = *(volatile uint16_t *) M50_VD_SEQ_RATE;
+        if (!(tab > 0x1000 && tab < 0x60000000 && !(tab & 1) && rate <= 12)) return;
+        volatile uint16_t *e = (volatile uint16_t *) (tab + M50_4K_SEQ * 0x1a + rate * 2);
+        uint16_t v = *e;
+        if (v < 0x900 || v > 0xa00)
+        {
+            /* not one of Canon's 4K frame lengths: leave it */
+            static uint32_t logged = 0xFFFFFFFF;
+            if (logged != rate) { logged = rate; printf("4K movie: VD row 11 rate %d = %x, not patched\n", rate, v); }
+            return;
+        }
+        m4k_entry = e;
+        m4k_orig = v;
+        m4k_ready = 0;
+        printf("4K movie: VD row 11 rate %d = %x -> %x (%d fps)\n", rate, v, want,
+               movie4k_fps_x1000[movie4k_fps] / 1000);
+    }
+    if (m4k_b && m4k_b != want)
+    {
+        m4k_ready = 0;                      /* new frame rate: needs another restart */
+        /* fps changed while the row stays patched (T5 -> T6): say so, card.sh tests looks for it */
+        printf("4K movie: VD row 11 = %x -> %x (%d fps)\n", m4k_orig, want,
+               movie4k_fps_x1000[movie4k_fps] / 1000);
+    }
+    *m4k_entry = want;
+    /* 2026-12-01: moving the PSave entries turned the screen black as soon as the preset was
+     * picked (Canon's Vram timers read them live). Off; the pink frames remain open. */
+    if (0)
+    {
+        uint32_t base = (uint32_t) m4k_entry;      /* T + 11*0x1a + rate*2 */
+        int delta = want - m4k_orig;
+        for (int i = 0; i < 3; i++)
+        {
+            volatile uint16_t *e = (volatile uint16_t *) (base + m4k_ps_off[i]);
+            if (!m4k_ps[i])
+            {
+                if (*e < 0x700 || *e > 0x9b0) continue;   /* only Canon's 4K values seen so far */
+                m4k_ps[i] = e;
+                m4k_ps_orig[i] = *e;
+            }
+            if (*e != m4k_ps_orig[i] + delta)
+            {
+                *e = m4k_ps_orig[i] + delta;
+                printf("4K movie: timing +%x = %x -> %x\n", m4k_ps_off[i], m4k_ps_orig[i], *e);
+            }
+        }
+    }
+    *(volatile uint32_t *) M50_FPS_TIMER_B = want;
+    *(volatile uint32_t *) M50_FPS_CONFIRM = 1;
+    m4k_b = want;
 }
 
 static void photo_lv_24p_step()
 {
     photo_lv_table_step();
 
-    if (!photo_lv_24p() || !photo_lv_vdfix)
+    /* the experimental VD fix only knows 23.976 / 29.97 */
+    if (!photo_lv_24p() || !photo_lv_vdfix || photo_lv_fps >= PHOTO_LV_FPS_OFF)
     {
         if (photo_lv_fix_applied)
         {
@@ -340,7 +663,7 @@ static void photo_lv_24p_step()
         if (photo_lv_24p())
         {
             /* timer B (Canon writes the same value itself with the table fix) */
-            *(volatile uint32_t *) M50_FPS_TIMER_B = photo_lv_fps ? M50_TIMER_B_29970 : M50_TIMER_B_23976;
+            *(volatile uint32_t *) M50_FPS_TIMER_B = photo_lv_timer_b_now();
             *(volatile uint32_t *) M50_FPS_CONFIRM = 1;
             photo_lv_angle_step();
             photo_lv_expcode_step();
@@ -364,7 +687,7 @@ static void photo_lv_24p_step()
         photo_lv_fix_applied = 1;
     }
 
-    *(volatile uint32_t *) M50_FPS_TIMER_B = photo_lv_fps ? M50_TIMER_B_29970 : M50_TIMER_B_23976;
+    *(volatile uint32_t *) M50_FPS_TIMER_B = photo_lv_timer_b_now();
     *(volatile uint32_t *) M50_FPS_CONFIRM = 1;
 
     if (photo_lv_fix_applied)
@@ -398,12 +721,23 @@ static void photo_lv_24p_step()
 static int rec_frame_skip()
 {
     if (photo_lv_24p()) return 1;
-    return (PHOTO_LV_LAZY_ALLOC && fps_get_current_x1000() > 45000) ? 2 : 1;
+    /* "OFF" = Canon's 59.94 recorded as 29.97; any other choice (an unknown readout) keeps all frames */
+    return (PHOTO_LV_LAZY_ALLOC && photo_lv_fps == PHOTO_LV_FPS_OFF && fps_get_current_x1000() > 45000) ? 2 : 1;
 }
 
 static int rec_fps_x1000()
 {
-    if (photo_lv_24p()) return photo_lv_fps ? 29970 : 23976;
+    /* only when Canon really runs our frame length (VD table patched or VD fix applied); in x5 the
+     * patch once missed and the clips said 23.976 while the sensor ran at 29.97 */
+    if (photo_lv_24p() && (photo_lv_tab_entry || photo_lv_fix_applied))
+    {
+        int b = photo_lv_timer_b_now();
+        if (b == photo_lv_timer_b_want() && photo_lv_fps_x1000[PHOTO_LV_FPS_IDX])
+            return photo_lv_fps_x1000[PHOTO_LV_FPS_IDX];
+        return (int)(27000000000LL / (722 * (b + 1)));    /* capped (x5): what really runs */
+    }
+    if (m4k_b)
+        return (int)(27000000000LL / ((M50_4K_TIMER_A + 1) * (m4k_b + 1)));
     return fps_get_current_x1000() / rec_frame_skip();
 }
 #define OUTPUT_14BIT_NATIVE 0
@@ -489,7 +823,7 @@ static int bpp_digital_gain()
 
 static int raw_digital_gain_ok()
 {
-    /* M50: index 4 is "13-bit compact" (CRX rounded field), never the DIGIC 5 digital-gain trick */
+    /* M50: the lossless modes are Canon CRX (modules/silent/lossless.c), never the DIGIC 5 digital-gain trick */
     if (is_camera("M50", "*")) return 0;
 
     if (output_format > OUTPUT_14BIT_LOSSLESS)
@@ -541,6 +875,19 @@ static GUARDED_BY(settings_sem) int configured_pre_recording_settings = 0;
 
 static GUARDED_BY(LiveViewTask) int skip_x = 0;
 static GUARDED_BY(LiveViewTask) int skip_y = 0;
+
+/* 1x photo LV (3x5, 838 rows): the sensor's reset scan for the next frame runs 2 rows per line
+ * period and stops at the frame end, so raw rows below about 2 * AC + 79 get no exposure and come
+ * out black (M01-0750, 60p at 1/180 = AC 208: black from row 502; M30-2035, Canon's 1/125 =
+ * AC 300: black from row 679; the old "angle >= ~90 deg at 24p" fits too). Lowest AC that still
+ * exposes the recorded area, 16 rows spare; 0 when it doesn't apply. */
+static int photo_lv_min_ac()
+{
+    if (lv_dispsize != 1 || raw_info.width <= 0 || raw_info.width >= 3000) return 0;
+    int bottom = skip_y + res_y;
+    if (res_y <= 0 || bottom <= 0 || bottom > raw_info.height) return 0;
+    return MAX(0, (bottom + 16 - 79 + 1) / 2);
+}
 static GUARDED_BY(LiveViewTask) int frame_offset_x = 0;
 static GUARDED_BY(LiveViewTask) int frame_offset_y = 0;
 static GUARDED_BY(GuiMainTask)  int frame_offset_delta_x = 0;
@@ -561,7 +908,16 @@ static volatile int raw_recording_state = RAW_IDLE;
 #define RAW_IS_FINISHING (raw_recording_state == RAW_FINISHING)
 
 #define VIDF_HDR_SIZE 64
-#define CRX_MAX_WRITE_GROUP 6     /* frames per FIO write in lossless mode (about 9 MB) */
+/* 2026-12-01 afternoon: 32 frames / 30 MB (was 16 / 24). The card was still getting faster at the
+ * biggest writes measured (72-82 MB/s at 19-21 MB), and a single SD transfer can be up to
+ * 0xFFFE sectors (~32 MB, where add_mem_region splits slot groups anyway). Small groups were for a
+ * 51 MB buffer; with the encoder rings it is ~100 MB. Take end prints "Writes:" to check. */
+#define CRX_MAX_WRITE_GROUP 32    /* frames per FIO write in lossless mode, at most... */
+/* 2026-12-02: every lossless write was 1 frame (Writes: "<8MB 976"): the card finishes a 2.5 MB write
+ * before the next frame arrives, so the writer never had more than one. The card is faster with
+ * bigger writes, so in lossless mode wait until this much is queued (unless slots run low). */
+static CONFIG_INT("raw.crx.minwrite2", crx_min_write, 1);  /* 0 one frame, 1 8 MB, 2 16 MB */
+#define CRX_MAX_WRITE_BYTES (30 * 1024 * 1024)   /* ...and about this many bytes */
 
 /* one video frame */
 struct frame_slot
@@ -594,6 +950,8 @@ static struct semaphore *write_queue_sem = NULL;
 static volatile                 struct frame_slot slots[1023];      /* frame slots */
 static GUARDED_BY(settings_sem) int total_slot_count = 0;           /* how many frame slots we have (including the reserved ones) */
 static GUARDED_BY(settings_sem) int valid_slot_count = 0;           /* total minus reserved */
+static int last_buffer_bytes = 0;
+static int last_buffer_slots = 0;                                    /* frame buffer of the last take */
 static GUARDED_BY(LiveViewTask) int capture_slot = -1;              /* in what slot are we capturing now (index) */
 static volatile                 int force_new_buffer = 0;           /* if some other task decides it's better to search for a new buffer */
 
@@ -607,6 +965,15 @@ static GUARDED_BY(LiveViewTask) int skipped_frames = 0;             /* how many 
 static GUARDED_BY(RawRecTask)   int chunk_frame_count[CARD_COUNT] = {0};          /* how many frames in the current file chunk */
 static volatile                 int buffer_full = 0;                /* true when the memory becomes full */
        GUARDED_BY(RawRecTask)   char *raw_movie_filename = NULL;      /* file name for current (or last) movie */
+static int sensor_gain;         /* M50 sensor gain, see sg_setting() */
+static int take_temp_start = 0;
+#define SG_PROBE 8      /* Dual ISO probe; 9..11 Dual ISO */
+#define SG_AUTO 12      /* ML auto: picks the level from the exposure assistant, slowly, never mid-take */
+#define SG_CHOICES 13
+extern volatile int bmp_refresh_hold;     /* src/bmp.c: no compositor refresh during a take */
+int raw_sensor_gain_is_dual();
+static int m50_clip_info(char *buf, int n);   /* text for the MLV INFO block, near the panel code */
+static int sg_auto_level = 2;
 static GUARDED_BY(RawRecTask)   char chunk_filename[CARD_COUNT][FIO_MAX_PATH_LENGTH] = {0};          /* file name for current movie chunk */
 static GUARDED_BY(RawRecTask)   int64_t written_total[CARD_COUNT] = {0};          /* how many bytes we have written in this movie */
 static GUARDED_BY(RawRecTask)   int64_t written_chunk[CARD_COUNT] = {0};          /* same for current chunk */
@@ -991,6 +1358,14 @@ void update_resolution_params()
         {
             max_frame_size &= ~4095;
         }
+        /* M50 CRX (2026-12-02): frames are 38-56 % of 14-bit uncompressed in 12-bit lossless (57-66 %
+         * in 14-bit), and a full-size slot each left 6 slots in 35 MB: the first slow frames of a
+         * take filled them (buffer full at frame 8). An oversized frame stops the take cleanly. */
+        if (is_camera("M50", "*"))
+        {
+            int pct = (output_format == OUTPUT_12BIT_LOSSLESS) ? 72 : 82;
+            max_frame_size = (frame_size_padded / 100 * pct) & ~4095;
+        }
     }
 
     update_cropping_offsets();
@@ -1071,13 +1446,15 @@ static int get_estimated_compression_ratio()
     switch (output_format)
     {
         case OUTPUT_14BIT_LOSSLESS:
-            return 60;
+            /* M50 CRX, rounded bits off: 1805376 / 2825028 B = 64 % (Open Gate, M28-1837 frame 0) */
+            return is_camera("M50", "*") ? 65 : 60;
         case OUTPUT_12BIT_LOSSLESS:
             return 52;
         default:
             /* handle possible overflows from old config */
             output_format = OUTPUT_AUTO_BIT_LOSSLESS;
-            return 50;
+            /* M50 compact test, likely 10-bit: 12-bit lossless measured ~6.7 bits/px, minus 2 */
+            return is_camera("M50", "*") ? 35 : 50;
     }
     
     /* should be unreachable */
@@ -1451,6 +1828,14 @@ static MENU_UPDATE_FUNC(aspect_ratio_update)
     write_speed_update(entry, info);
 }
 
+static MENU_UPDATE_FUNC(lossless_movie_update)
+{
+    if (!OUTPUT_COMPRESSION_REQUESTED)
+        MENU_SET_WARNING(MENU_WARN_INFO, "Only matters with a lossless Data format.");
+    else if (!is_movie_mode())
+        MENU_SET_WARNING(MENU_WARN_INFO, "Photo mode (Open Gate) lossless works without this.");
+}
+
 static MENU_UPDATE_FUNC(output_format_update)
 {
     refresh_raw_settings(0);
@@ -1466,6 +1851,10 @@ static MENU_UPDATE_FUNC(output_format_update)
         if (tried_format != output_format && RAW_IS_IDLE) { tried_format = output_format; lossless_m50_prealloc(); }
         if (!lossless_ready())
             MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Lossless needs 5 MB: restart the camera with this setting (records 14-bit now).");
+    }
+    else if (OUTPUT_COMPRESSION_REQUESTED && is_camera("M50", "*") && is_movie_mode() && !lossless_movie)
+    {
+        MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Movie mode: lossless records 0 frames. Use photo mode, or the TEST below.");
     }
     else if (!raw_lv_bpp_change_supported() && !BPP_BY_EDMAC && output_format != OUTPUT_14BIT_NATIVE)
     {
@@ -1487,15 +1876,19 @@ static MENU_UPDATE_FUNC(output_format_update)
             break;
     }
 
-    if (output_format == OUTPUT_12BIT_LOSSLESS && is_camera("M50", "*"))
+    if (output_format == OUTPUT_14BIT_LOSSLESS && is_camera("M50", "*"))
+    {
+        MENU_SET_HELP("M50: exact 14-bit, Canon CRX lossless (~65%%). PC: contrib/m50/mlvcrx.");
+    }
+    else if (output_format == OUTPUT_12BIT_LOSSLESS && is_camera("M50", "*"))
     {
         MENU_SET_VALUE("12-bit lossless");
         MENU_SET_HELP("M50: exact 12-bit data (2 lowest bits dropped by the EDMAC), CRX lossless.");
     }
     else if (output_format == OUTPUT_AUTO_BIT_LOSSLESS && is_camera("M50", "*"))
     {
-        MENU_SET_VALUE("10-bit lossless");
-        MENU_SET_HELP("M50: 12-bit data with CRX rounding (error <= 2 at 12-bit = 10-bit precision).");
+        MENU_SET_VALUE("Lossless compact (=12-bit)");
+        MENU_SET_HELP("M50: EDMAC depth setting 0 turned out to give 12-bit samples, same as 12-bit lossless.");
     }
     else if (output_format > OUTPUT_14BIT_LOSSLESS)
     {
@@ -1807,6 +2200,10 @@ void realloc_buffers()
     info_led_on();
     free_buffers();
 
+    /* movie lossless TEST: the encoder's own buffers first (4 x 8 MB, held until a restart) */
+    if (OUTPUT_COMPRESSION_REQUESTED && (is_movie_mode() ? lossless_movie : raw_info.height == 2202))
+        lossless_m50_movie_prepare();
+
     /* allocate the entire memory, but only use large chunks */
     /* yes, this may be a bit wasteful, but at least it works */
     /* note: full memory allocation is very slow (1-2 seconds) */
@@ -1854,11 +2251,15 @@ int setup_buffers()
     total_slot_count = 0;
     valid_slot_count = 0;
 
+    static int said_no_suites = 0;
     if (!shoot_mem_suite && !srm_mem_suite)
     {
-        printf("No memory suites.\n");
+        /* normal while idle (memory is only taken at REC): every console line is a card write,
+         * so say it once until memory shows up again */
+        if (!said_no_suites++) printf("No memory suites.\n");
         return 0;
     }
+    said_no_suites = 0;
 
     printf("Setting up buffers (frame size %s, ", format_memory_size(max_frame_size));
     printf("fullres size %s)\n", format_memory_size(fullres_buf_size));
@@ -1956,6 +2357,8 @@ int setup_buffers()
     }
 
     printf("Allocated %d slots.\n", valid_slot_count);
+    last_buffer_bytes = valid_slot_count * max_frame_size;     /* for the panel's take estimate */
+    last_buffer_slots = valid_slot_count;
 
     /* we need at least 2 slots */
     if (valid_slot_count < 2)
@@ -3068,8 +3471,11 @@ static void compress_task()
             {
                 /* M50: the CRX backend locks ch61/24 itself and sets up encoder Id 1 */
                 lossless_m50_round_field = 1;
+                /* movie-mode lossless stays off whatever the menu says: the encoder times out there
+                 * (2026-11-28) and the timeout also broke the next photo-mode takes */
+                lossless_m50_allow_movie = lossless_movie;   /* only test 2 of "M50 Tests" sets it */
                 lossless_m50_mode = (output_format == OUTPUT_12BIT_LOSSLESS) ? 1 : (output_format == OUTPUT_AUTO_BIT_LOSSLESS) ? 2 : 0;
-                printf("CRX mode %d (%s)\n", lossless_m50_mode, lossless_m50_mode == 1 ? "12-bit lossless" : lossless_m50_mode == 2 ? "10-bit" : "14-bit lossless");
+                printf("CRX mode %d (%s)\n", lossless_m50_mode, lossless_m50_mode == 1 ? "12-bit lossless" : lossless_m50_mode == 2 ? "compact test" : "14-bit lossless");
                 lossless_rec_start();
             }
 
@@ -3137,6 +3543,8 @@ static void compress_task()
                 {
                     printf("Compression error %d at frame %d\n", compressed_size, frame_count-1);
                     buffer_full = 1;
+                    if (compressed_size == -10 && is_camera("M50", "*"))
+                        NotifyBox(6000, "Lossless encoder stuck after a timeout.\nTurn the camera off and on.");
                 }
                 memset(out_ptr, 0, 64);
                 memcpy(out_ptr, "CRXERR", 6);
@@ -3309,6 +3717,7 @@ void process_frame(int next_fullsize_buffer_pos)
 static REQUIRES(LiveViewTask)
 unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 {
+    movie4k_step();     /* first: it also puts Canon's row back when RAW video is off */
     if (!raw_video_enabled) return 0;
     if (!compress_mq) return 0;
     if (!RAW_LV_MODE_OK) return 0;
@@ -3345,6 +3754,16 @@ unsigned int FAST raw_rec_vsync_cbr(unsigned int unused)
 
     static int vsync_phase = 0;
     if (vsync_phase++ % rec_frame_skip()) return 0;
+
+    /* timelapse: the first frame right away, then one every TIMELAPSE_MS.
+     * frame_count 0 -> 1 is process_frame's "first frame callback" (nothing captured), so the
+     * gate starts after it (M29-1426..1429: 0 frames, the first real one was a whole interval late) */
+    if (TIMELAPSE_MS)
+    {
+        int now = get_ms_clock();
+        if (frame_count > 1 && now - timelapse_next_ms < 0) return 0;
+        timelapse_next_ms = now + TIMELAPSE_MS;
+    }
     
     /* double-buffering */
     raw_lv_redirect_edmac(fullsize_buffers[fullsize_buffer_pos % 2]);
@@ -3477,9 +3896,10 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
         file_hdr[i].fileNum = 0;
         file_hdr[i].fileCount = 0; //autodetect
         file_hdr[i].fileFlags = 4;
-        /* M50 lossless = Canon CRX (CR3) planes, not LJ92: own flag 0x1000, see tools/crx */
+        /* M50 lossless = Canon CRX (CR3) planes, not LJ92: flag 0x1000 (+0x2000 12-bit, +0x4000 compact test);
+         * decoded by contrib/m50/mlvcrx on the PC and modules/raw_video/mlv_play/crx_m50.c on the camera */
         file_hdr[i].videoClass = MLV_VIDEO_CLASS_RAW |
-            (OUTPUT_COMPRESSION ? (is_camera("M50", "*") ? (0x1000 | (output_format >= OUTPUT_12BIT_LOSSLESS ? 0x2000 : 0)) : MLV_VIDEO_CLASS_FLAG_LJ92) : 0);
+            (OUTPUT_COMPRESSION ? (is_camera("M50", "*") ? (0x1000 | (output_format == OUTPUT_12BIT_LOSSLESS ? 0x2000 : output_format == OUTPUT_AUTO_BIT_LOSSLESS ? 0x4000 : 0)) : MLV_VIDEO_CLASS_FLAG_LJ92) : 0);
         file_hdr[i].audioClass = 0;
         file_hdr[i].videoFrameCount = 0; //autodetect
         file_hdr[i].audioFrameCount = 0;
@@ -3529,6 +3949,22 @@ void init_mlv_chunk_headers(struct raw_info *raw_info)
 
     mlv_fill_idnt(&idnt_hdr, mlv_start_timestamp);
     mlv_fill_expo(&expo_hdr, mlv_start_timestamp);
+    {
+        /* M50: ML sets the sensor gain itself: write that ISO (Canon's auto gives 0 here).
+         * Dual ISO clips get their base ISO; dualiso.py finds the pattern on its own. */
+        static const int dual_base[3] = { 100, 100, 200 };
+        int iso = 0;
+        if (sensor_gain >= 1 && sensor_gain <= 7) iso = 100 << (sensor_gain - 1);
+        else if (sensor_gain == SG_AUTO)          iso = 100 << sg_auto_level;
+        else if (raw_sensor_gain_is_dual())       iso = dual_base[sensor_gain - SG_PROBE - 1];
+        if (iso)
+        {
+            expo_hdr.isoMode = 0;
+            expo_hdr.isoValue = iso;
+            expo_hdr.isoAnalog = iso;
+            expo_hdr.digitalGain = 0;
+        }
+    }
     if (photo_lv_24p() && (photo_lv_tab_entry || photo_lv_fix_applied) && photo_lv_shutter_lines())
     {
         /* our photo-LV shutter, not Canon's photo setting (shutterValue in us, see mlv.c) */
@@ -3565,6 +4001,17 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rtci_hdr);
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&wbal_hdr);
         fail |= mlv_write_vers_blocks(f, mlv_start_timestamp);
+        /* 2026-12-01: what this clip is (preset, readout, format, ISO), for card.sh list / mlvcrx */
+        {
+            static union { mlv_info_hdr_t h; uint8_t raw[sizeof(mlv_info_hdr_t) + 160]; } info;
+            char *txt = (char *) info.raw + sizeof(mlv_info_hdr_t);
+            memset(&info, 0, sizeof(info));
+            int len = m50_clip_info(txt, 156);
+            mlv_set_type((mlv_hdr_t *) &info.h, "INFO");
+            mlv_set_timestamp((mlv_hdr_t *) &info.h, mlv_start_timestamp);
+            info.h.blockSize = sizeof(mlv_info_hdr_t) + ((len + 1 + 3) & ~3);
+            fail |= !mlv_write_hdr(f, (mlv_hdr_t *) &info.h);
+        }
     }
     
     /* write all queued blocks, if any */
@@ -3760,8 +4207,11 @@ void raw_video_rec_task(uint32_t card_index)
     int liveview_hacked = 0;
     int last_write_timestamp = 0; /* last FIO_WriteFile call */
     int crx_write_count = 0;      /* lossless: writes in this take, for the slow-write log */
+    /* card speed by write size, this take: < 8, 8-16, 16-24, >= 24 MB (count, KB, ms) */
+    int wst_n[4] = {0}, wst_kb[4] = {0}, wst_ms[4] = {0};
     int last_processed_frame = 0;
     int fps = 1;
+    int created_file = 0;         /* this take created raw_movie_filename (only then may an empty take delete it) */
 
     written_total[card_index] = 0; /* in bytes */
     writing_time[card_index] = 0;
@@ -3777,6 +4227,10 @@ void raw_video_rec_task(uint32_t card_index)
         take_semaphore(settings_sem, 0);
         raw_recording_state = RAW_PREPARING;
         give_semaphore(settings_sem);
+
+        /* no compositor refresh for the whole take (src/bmp.c): a stray draw from any error
+         * path can't crash the M50's encoder; whatever was drawn shows after the take */
+        bmp_refresh_hold = 1;
 
         mlv_rec_call_cbr(MLV_REC_EVENT_PREPARING, NULL);
 
@@ -3838,9 +4292,30 @@ void raw_video_rec_task(uint32_t card_index)
         /* wait for two frames to be sure everything is refreshed */
         wait_lv_frames(2);
 
-        /* detect raw parameters (geometry, black level etc) */
-        raw_set_dirty();
-        if (!raw_update_params())
+        /* 4K movie slowed: the sensor only follows after a LiveView restart (else pink frames) */
+        if (m4k_n_failed && movie4k_fps == 2)
+        {
+            NotifyBox(6000, "12 fps needs a free patch page: panel ISO to Canon/auto, restart.");
+            goto cleanup;
+        }
+        if ((m4k_entry || m4k_n_on) && !m4k_ready)
+        {
+            NotifyBox(6000, "Canon movie size FHD, then back to 4K, first (applies %d fps).",
+                      movie4k_fps_x1000[movie4k_fps] / 1000);
+            goto cleanup;
+        }
+
+        /* detect raw parameters (geometry, black level etc). M50 (2026-12-01): the black-level
+         * check sometimes trips on one frame (noisy optical-black rows): try a few frames before
+         * giving up, instead of an empty take. */
+        int raw_ok = 0;
+        for (int tries = 0; tries < 6 && !raw_ok; tries++)
+        {
+            if (tries) wait_lv_frames(1);
+            raw_set_dirty();
+            raw_ok = raw_update_params();
+        }
+        if (!raw_ok)
         {
             NotifyBox(5000, "Raw detect error");
             goto cleanup;
@@ -3854,6 +4329,7 @@ void raw_video_rec_task(uint32_t card_index)
 
         /* create output file */
         raw_movie_filename = get_next_raw_movie_file_name();
+        take_temp_start = efic_temp;
         if (raw_movie_filename == NULL)
         {
             goto cleanup;
@@ -3865,6 +4341,7 @@ void raw_video_rec_task(uint32_t card_index)
             NotifyBox(5000, "File create error");
             goto cleanup;
         }
+        created_file = 1;
 
         /* Need to start the recording of audio before the init of the mlv chunk */
         mlv_rec_call_cbr(MLV_REC_EVENT_STARTING, NULL);
@@ -3990,6 +4467,7 @@ void raw_video_rec_task(uint32_t card_index)
         
         int group_size = 0;
         int meta_slots = 0;
+        int group_cut = 0;          /* 1: the next ready frame is not contiguous */
         for (int i = w_head; i != w_tail; INC_MOD(i, COUNT(writing_queue)))
         {
             int slot_index = writing_queue[i];
@@ -4032,6 +4510,7 @@ void raw_video_rec_task(uint32_t card_index)
             }
             else
             {
+                group_cut = 1;
                 break;
             }
             
@@ -4042,6 +4521,25 @@ void raw_video_rec_task(uint32_t card_index)
         int num_frames = MOD(last_grouped - w_head + 1, COUNT(writing_queue));
         
         int free_slots = count_free_slots();
+
+        /* lossless: collect a bigger write first (see crx_min_write) */
+        {
+            static int wait_since = 0;
+            int min_bytes = crx_min_write == 1 ? 8 << 20 : crx_min_write == 2 ? 16 << 20 : 0;
+            if (OUTPUT_COMPRESSION && min_bytes && raw_recording_state == RAW_RECORDING &&
+                !group_cut && free_slots >= 4 && group_size < min_bytes)
+            {
+                if (!wait_since) wait_since = get_ms_clock();
+                if (get_ms_clock() - wait_since < 1500)
+                {
+                    if (card_spanning)
+                        give_semaphore(write_queue_sem);
+                    msleep(10);
+                    continue;
+                }
+            }
+            wait_since = 0;
+        }
         
         /* if we are about to overflow, save a smaller number of frames, so they can be freed quicker */
         if (measured_write_speeds[card_index])
@@ -4069,6 +4567,23 @@ void raw_video_rec_task(uint32_t card_index)
         if (OUTPUT_COMPRESSION && num_frames > CRX_MAX_WRITE_GROUP)
         {
             num_frames = CRX_MAX_WRITE_GROUP;
+        }
+        /* 2026-12-01: cap by bytes, not only by frames. The card writes faster in bigger pieces
+         * (takes so far: 34 MB/s at 0.5 MB per frame, 60 at 2 MB, 82 at 3.5 MB; 6 frames per write),
+         * and the speed left over after a card pause is what refills the buffer (2.5K needs 53 MB/s
+         * and its 13 MB writes ran at ~60). 6 frames of 1 MB were also needlessly small. */
+        if (OUTPUT_COMPRESSION && num_frames > 1)
+        {
+            int bytes = 0, k = 0;
+            for (int i = w_head; k < num_frames; INC_MOD(i, COUNT(writing_queue)), k++)
+            {
+                int slot_index = writing_queue[i];
+                int sz = slot_index >= 0 ? slots[slot_index].size : 0;
+                if (k > 0 && bytes + sz > CRX_MAX_WRITE_BYTES)
+                    break;
+                bytes += sz;
+            }
+            num_frames = MAX(1, k);
         }
 
         int after_last_grouped = MOD(w_head + num_frames, COUNT(writing_queue));
@@ -4124,9 +4639,15 @@ void raw_video_rec_task(uint32_t card_index)
         
         last_write_timestamp = get_ms_clock();
         writing_time[card_index] += last_write_timestamp - t0;
+        {
+            int b = COERCE(group_size >> 23, 0, 3);     /* 8 MB buckets */
+            wst_n[b]++; wst_kb[b] += group_size >> 10; wst_ms[b] += last_write_timestamp - t0;
+        }
 
         crx_write_count++;
-        if (OUTPUT_COMPRESSION && (crx_write_count == 1 || last_write_timestamp - t0 > 300))
+        /* first write, and real card pauses: 300 ms more than the write takes at 40 MB/s
+         * (with up to 30 MB per write, a fixed 300 ms would flag ordinary writes) */
+        if (OUTPUT_COMPRESSION && (crx_write_count == 1 || last_write_timestamp - t0 > 300 + group_size / 40000))
         {
             printf("CRX write %d: %d frames, %d KB, %d ms, free slots %d\n", crx_write_count, num_frames,
                    group_size / 1024, last_write_timestamp - t0, free_slots);
@@ -4382,13 +4903,25 @@ cleanup:
                fps_get_current_x1000() / 1000, fps_get_current_x1000() % 1000, rec_frame_skip());
         timer_a_changes = 0;
     }
+    /* for contrib/m50/report.py: which file, and the ML sensor gain it was shot with
+     * (0 Canon, 1..7 ~ISO 100..6400, 8 probe, 9..11 Dual ISO, 12 auto at level a) */
+    printf("Take file: %s gain %d a%d temp %d->%d\n", raw_movie_filename ? raw_movie_filename : "-", sensor_gain,
+           sg_auto_level, take_temp_start, efic_temp);
     /* card speed actually achieved by this take (FIO_WriteFile time only) */
     printf("Take: %d frames, %d MB written, write time %d ms, %d MB/s\n",
            frame_count, (int)(written_total[card_index] >> 20), writing_time[card_index],
            writing_time[card_index] ? (int)((written_total[card_index] >> 10) * 1000 / writing_time[card_index] >> 10) : 0);
+    /* for contrib/m50/report.py: write size -> card speed (MB/s), only buckets that were used */
+    printf("Writes: <8MB %d %d, 8-16MB %d %d, 16-24MB %d %d, 24MB+ %d %d (count MB/s)\n",
+           wst_n[0], wst_ms[0] ? wst_kb[0] / wst_ms[0] * 1000 / 1024 : 0,
+           wst_n[1], wst_ms[1] ? wst_kb[1] / wst_ms[1] * 1000 / 1024 : 0,
+           wst_n[2], wst_ms[2] ? wst_kb[2] / wst_ms[2] * 1000 / 1024 : 0,
+           wst_n[3], wst_ms[3] ? wst_kb[3] / wst_ms[3] * 1000 / 1024 : 0);
     if (f)
         finish_chunk(f, card_index);
-    if (!written_total[card_index]
+    /* only delete a file this take created: a take that stops before creating one (REC guard,
+     * resolution change) used to delete the PREVIOUS clip, whose name was still here */
+    if (!written_total[card_index] && created_file
         && raw_movie_filename != NULL)
     {
         FIO_RemoveFile(raw_movie_filename);
@@ -4428,6 +4961,7 @@ cleanup:
         }
 
         ResumeLiveView();
+        bmp_refresh_hold = 0;
         redraw();
         raw_recording_state = RAW_IDLE;
         mlv_rec_call_cbr(MLV_REC_EVENT_STOPPED, NULL);
@@ -4483,6 +5017,850 @@ static MENU_UPDATE_FUNC(raw_playback_update)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Record a video clip first.");
 }
 
+
+/* M50 quick setup: one menu item that sets the RAW options for the modes that work well
+ * (2026-11-28 camera tests). Canon's own mode (photo / movie size / 5x) is still set on the
+ * camera; the item says which one, and warns when the camera is not in it. */
+/* 2026-11-30: reordered best first, with a rating; new config name so an old saved number
+ * doesn't silently pick a different preset */
+static CONFIG_INT("raw.preset2", raw_preset, 0);
+#define RAW_PRESET_COUNT 19
+#define PRESET_LL4K 18          /* 1080p 12-bit lossless in Canon's 4K movie mode (own encoder buffers, 2026-12-02) */
+#define PRESET_T1 10            /* T1..T7: one-pick camera tests (2026-12-01), see RESOLUTION-TESTS.md */
+#define PRESET_OGP 9            /* Open Gate 3x3 experiment */
+/* rating shown on the panel and in the menu: BEST = every pixel read (1:1), runs continuously */
+static const char *raw_preset_rating[RAW_PRESET_COUNT] =
+    { "", "BEST", "BEST", "BEST", "MAX", "GOOD", "SOFT", "SOFT", "SOFT", "TEST",
+      "BEST", "BEST", "MAX", "MAX", "TEST", "TEST", "TEST", "TEST", "BEST" };
+/* the tests: Canon mode needed, width index, aspect index, format, photo LV fps index / 4K movie fps */
+static const struct { int movie; int res; int aspect; int fmt; int fps; int m4k; const char *help; } raw_tests[8] = {
+    { 0,  8, 4, OUTPUT_12BIT_LOSSLESS, 0, 0, "3072x1168 at 23.98, every pixel, 12-bit lossless. Continuous (tested 28 s). Photo M, 5x." },
+    { 0, 10, 2, OUTPUT_12BIT_LOSSLESS, 9, 0, "4024x1168, the whole 5x band, at 15 fps. Continuous (tested 19 s). Photo M, 5x." },
+    { 0, 10, 2, OUTPUT_12BIT_LOSSLESS, 8, 0, "4024x1168 at 20 fps: at the card limit (tested 14 s, no drops). Calm scenes. Photo M, 5x." },
+    { 0,  9, 4, OUTPUT_12BIT_LOSSLESS, 0, 0, "3520x1168 at 23.98: just over the card speed (tested 33 s, buffer never filled). Photo M, 5x." },
+    { 1,  6, 10, OUTPUT_10BIT_UNCOMPRESSED, 0, 0, "2560x1440 16:9 at Canon 23.98, every pixel, 10-bit: ~105 MB/s, card ~67: short takes (TEST). Movie 4K."},
+    { 1,  7, 10, OUTPUT_10BIT_UNCOMPRESSED, 0, 2, "2880x1620 at 11.99 fps via Canon's own frame multiplier (TEST, new 2026-12-02). Movie 4K." },
+    { 0,  4, 6, OUTPUT_12BIT_LOSSLESS, 6, 0, "60p slow motion with the shutter floor: no black bottom? Record 5 s." },
+    { 0,  6, 10, OUTPUT_12BIT_LOSSLESS, 0, 0, "After Debug > 4K readout in photo: 2560x1440 1:1 lossless at 23.98. Record 10 s." },
+};
+/* rawdump module: arms the Open Gate 3x3 experiment (0 if rawdump is not loaded) */
+extern WEAK_FUNC(ret_0) int rawdump_ogp_arm();
+
+static void raw_preset_apply(int p)
+{
+    lossless_movie = 0;     /* movie-mode lossless is a test: every preset turns it off */
+    /* data rates: lossless measured at ~45% of 12-bit (CRX f1 817280 B for 1.7 MB) at low ISO;
+     * more at high ISO / busy scenes. The card writes 51-62 MB/s (Take: lines 2026-11-30). */
+    int photo5x = 1;
+    switch (p)
+    {
+        case 1: /* BEST: 2560x1090 (2.35:1) 1:1 from the x5 band, 12-bit lossless: ~45 MB/s */
+            resolution_index_x = 6; aspect_ratio_index = 6;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case 2: /* BEST: 1920x1080 1:1 from the x5 band, 12-bit lossless: ~34 MB/s, the safest */
+            resolution_index_x = 4; aspect_ratio_index = 10;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case 3: /* BEST: 1920x1080 1:1, 14-bit lossless (more shadow latitude): ~42 MB/s */
+            resolution_index_x = 4; aspect_ratio_index = 10;
+            output_format = OUTPUT_14BIT_LOSSLESS;
+            break;
+        case 4: /* MAX: 2880 wide 1:1, 2880x1168 (active height of the x5 band), 12-bit lossless:
+                 * 3.2 MB/frame = ~72 MB/s, and the card did 72 (M30-2028, 16 s, 2026-11-30) */
+            resolution_index_x = 7; aspect_ratio_index = 5;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case 5: /* GOOD: 1:1 crop 1080p in Canon's 4K movie mode, 10-bit: 62 MB/s */
+            photo5x = 0;
+            resolution_index_x = 4; aspect_ratio_index = 10;
+            output_format = OUTPUT_10BIT_UNCOMPRESSED;
+            break;
+        case 6: /* SOFT: Open Gate, whole 3:2 sensor, squeezed 5:3 (804 lines), 12-bit lossless */
+            resolution_index_x = 5; aspect_ratio_index = 12;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case 7: /* SOFT: 60p slow motion, 1x photo LV (Canon's native 59.94), 1920x490 (2.35:1
+                 * desqueezed, 3x5), 12-bit lossless: ~39 MB/s. 1920x648 needed ~52 MB/s and
+                 * filled the buffer (M29-1444/1445) */
+            resolution_index_x = 4; aspect_ratio_index = 6;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case PRESET_LL4K: /* BEST: 1080p 1:1 in Canon's 4K movie mode, 12-bit lossless ~40 MB/s
+                           * (M02-1728: 351 frames until stopped; lossless.c own encoder buffers) */
+            photo5x = 0;
+            resolution_index_x = 4; aspect_ratio_index = 10;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            break;
+        case 8: /* SOFT: full view 1080p in movie FHD (3x3), 10-bit: 62 MB/s */
+            photo5x = 0;
+            resolution_index_x = 4; aspect_ratio_index = 10;
+            output_format = OUTPUT_10BIT_UNCOMPRESSED;
+            break;
+        case PRESET_OGP: /* TEST: Open Gate 3x3, full 3:2 sensor at 1 row in 3 (rawdump experiment) */
+            allow_photo_lv = 1; photo_lv_fps = 0; photo_lv_vdfix = 0; photo_lv_expcode = 0;
+            resolution_index_x = 5; res_x_fine = 0; aspect_ratio_index = 12;
+            output_format = OUTPUT_12BIT_LOSSLESS;
+            refresh_raw_settings(1);
+            /* 2026-12-01 (M01-0752): the edited lists don't change the sensor's rows, every frame
+             * repeats at row 840 (stretched, purple strip). Not armed until the rows really change;
+             * rawdump's Debug items still run the experiment. */
+            NotifyBox(5000, "Open Gate 3x3 doesn't work yet (picture repeats). Use OpenGate.");
+            return;
+        default:
+            if (p >= PRESET_T1 && p < PRESET_T1 + (int) COUNT(raw_tests))
+            {
+                int t = p - PRESET_T1;
+                photo5x = !raw_tests[t].movie;
+                resolution_index_x = raw_tests[t].res;
+                aspect_ratio_index = raw_tests[t].aspect;
+                output_format = raw_tests[t].fmt;
+                movie4k_fps = raw_tests[t].m4k;
+                /* the lossless encoder takes one CRX tile, at most 4088 wide (lossless.c M50_ONE_TILE_W),
+                 * and 4088x1168 exactly fills its 9549568-byte input buffer */
+                res_x_fine = (raw_tests[t].res == 10) ? -8 : 0;
+                if (photo5x)
+                {
+                    allow_photo_lv = 1; photo_lv_vdfix = 0; photo_lv_expcode = 0;
+                    photo_lv_fps = raw_tests[t].fps;
+                }
+                refresh_raw_settings(1);
+                return;
+            }
+            return;
+    }
+    movie4k_fps = 0;        /* the normal presets run Canon's own 4K frame rate */
+    if (p == PRESET_LL4K) lossless_movie = 1;
+    res_x_fine = 0;
+    if (photo5x)
+    {
+        allow_photo_lv = 1; photo_lv_vdfix = 0; photo_lv_expcode = 0;
+        photo_lv_fps = (p == 7) ? 6 : 0;    /* 59.94 for slow motion, else 23.976 */
+    }
+    refresh_raw_settings(1);
+}
+
+/* ---- "M50 Tests": a few buttons, the rest of ML's menus hidden while testing (2026-12-02) ----
+ * 1 lossless in photo mode with the encoder log (what normal looks like)
+ * 2 lossless in 4K movie mode with the encoder log (where it stops)
+ * 3 Canon's 4K readout in photo mode (T8): rawdump's arm, then the T8 preset
+ * Hiding uses shidden (not saved in the menu config), undone by "Show full menu". */
+extern WEAK_FUNC(ret_0) int rawdump_k4_go();
+extern WEAK_FUNC(ret_0) int rawdump_k4_state();
+extern WEAK_FUNC(ret_0) int rawdump_algs_go();
+static CONFIG_INT("raw.testui", test_ui, 1);
+static CONFIG_INT("raw.test.k4size", test_k4_size, 1);     /* 0 1920x1080, 1 2240x1260, 2 2560x1440 */
+static void test_k4_preset()
+{
+    raw_video_enabled = 1;
+    raw_preset = PRESET_T1 + 7; raw_preset_apply(raw_preset);
+    resolution_index_x = 4 + COERCE(test_k4_size, 0, 2);   /* 1920 / 2240 / 2560, 16:9 */
+    aspect_ratio_index = 10;
+    refresh_raw_settings(1);
+}
+static struct menu_entry test_menu[];
+#define TEST_HIDE_MAX 600
+static struct menu_entry *test_hidden[TEST_HIDE_MAX];
+static int test_nhidden = 0;
+
+static void test_ui_apply(int on)
+{
+    struct menu *mine = test_menu[0].parent_menu;
+    if (!mine) return;
+    if (!on)
+    {
+        for (int i = 0; i < test_nhidden; i++) test_hidden[i]->shidden = 0;
+        test_nhidden = 0;
+        return;
+    }
+    struct menu *m = mine;
+    while (m->prev) m = m->prev;
+    for (; m; m = m->next)
+    {
+        if (m == mine || IS_SUBMENU(m)) continue;
+        for (struct menu_entry *e = m->children; e; e = e->next)
+            if (!e->shidden && test_nhidden < TEST_HIDE_MAX) { e->shidden = 1; test_hidden[test_nhidden++] = e; }
+    }
+    select_menu_by_name("M50 Tests", test_menu[0].name);
+}
+
+static void test_ui_task()
+{
+    msleep(4000);           /* after every module has added its menus */
+    if (test_ui) test_ui_apply(1);
+}
+
+/* silent module (Shoot -> Silent Picture): half-press takes a DNG of the LiveView raw frame */
+static int silent_on()
+{
+    int v = menu_get_value_from_script("Shoot", "Silent Picture");
+    return v == INT_MIN ? -1 : v;
+}
+
+static void silent_set(int on)
+{
+    if (silent_on() < 0) return;
+    menu_set_value_from_script("Shoot", "Silent Picture", on);
+}
+
+static MENU_SELECT_FUNC(test_silent)
+{
+    if (!RAW_IS_IDLE) return;
+    int v = silent_on();
+    if (v < 0) { NotifyBox(5000, "silent.mo is not loaded (ML/MODULES)."); return; }
+    silent_set(!v);
+    if (!v)
+    {
+        raw_video_enabled = 0;      /* one raw user at a time; the video tests turn it back on */
+        NotifyBox(6000, "Silent photo ON: half-press = DNG of the LiveView frame. RAW video off.");
+    }
+    else NotifyBox(3000, "Silent photo OFF.");
+}
+
+static MENU_UPDATE_FUNC(test_silent_update)
+{
+    int v = silent_on();
+    MENU_SET_VALUE(v < 0 ? "not loaded" : v ? "ON" : "OFF");
+    if (v > 0) MENU_SET_WARNING(MENU_WARN_INFO, "Half-press: photo M 1x = whole view (soft); 5x or 4K arm = 1:1 crop.");
+}
+
+static MENU_SELECT_FUNC(test_lossless_photo)
+{
+    if (!RAW_IS_IDLE) return;
+    silent_set(0);
+    raw_video_enabled = 1;
+    raw_preset = 6; raw_preset_apply(6);                    /* Open Gate, 12-bit lossless, photo 1x */
+    rawdump_algs_go();
+    NotifyBox(6000, "Test 1: photo M, 1x. Press REC, record 5 s, stop.");
+}
+
+static MENU_SELECT_FUNC(test_lossless_movie)
+{
+    if (!RAW_IS_IDLE) return;
+    silent_set(0);
+    raw_video_enabled = 1;
+    raw_preset = PRESET_LL4K; raw_preset_apply(PRESET_LL4K);   /* 1080p 1:1 lossless in 4K movie mode */
+    rawdump_algs_go();
+    if (!is_movie_mode())
+    {
+        NotifyBox(6000, "Test 2: switch to movie mode, Canon size 4K, then press again.");
+        return;
+    }
+    NotifyBox(8000, "Test 2 ready. REC 5 s, stop. Frozen: battery out, restart.");
+}
+
+static MENU_SELECT_FUNC(test_k4)
+{
+    if (!RAW_IS_IDLE) return;
+    silent_set(0);
+    if (rawdump_k4_state() == 2)
+    {
+        /* armed: this press only picks the record settings (again) */
+        test_k4_preset();
+        NotifyBox(6000, "4K photo set: %s lossless. Press REC, record 10 s.",
+                  test_k4_size == 0 ? "1920x1080" : test_k4_size == 2 ? "2560x1440" : "2240x1260");
+        return;
+    }
+    if (!rawdump_k4_go()) NotifyBox(5000, "rawdump module is not loaded (Modules tab).");
+    test_k4_preset();
+}
+
+static MENU_UPDATE_FUNC(test_k4_update)
+{
+    switch (rawdump_k4_state())
+    {
+        case 0:
+            MENU_SET_VALUE("step 1");
+            MENU_SET_WARNING(MENU_WARN_ADVICE, "Movie mode, Canon size 4K, ML ISO off (panel ISO Canon/auto). Then press.");
+            break;
+        case 1:
+            MENU_SET_VALUE("step 2");
+            MENU_SET_WARNING(MENU_WARN_ADVICE, "Now photo M, 1x, press again. Then Playback, half-press back.");
+            break;
+        default:
+            MENU_SET_VALUE("ARMED");
+            MENU_SET_WARNING(MENU_WARN_ADVICE, "Playback, half-press back. If it runs: REC 10 s. Stuck: battery out.");
+            break;
+    }
+}
+
+static MENU_SELECT_FUNC(test_ui_toggle)
+{
+    test_ui = !test_ui;
+    test_ui_apply(test_ui);
+}
+
+static struct menu_entry test_menu[] = {
+    {
+        .name   = "1 Lossless photo",
+        .select = test_lossless_photo,
+        .help   = "Normal case: Open Gate 12-bit lossless in photo mode, with the encoder log.",
+        .help2  = "Photo M, 1x. Press, then REC 5 s.",
+    },
+    {
+        .name   = "2 Lossless 4K movie",
+        .select = test_lossless_movie,
+        .help   = "1080p lossless in Canon's 4K movie mode (blocked so far), with the encoder log.",
+        .help2  = "Movie mode, Canon 4K: press, then REC 10 s. Frozen: battery out, restart.",
+    },
+    {
+        .name   = "3 4K readout in photo",
+        .select = test_k4,
+        .update = test_k4_update,
+        .help   = "Canon's 4K readout in photo mode (lossless works there): 2560x1440 1:1 at 24.",
+        .help2  = "Press in movie 4K, press again in photo M 1x, Playback + half-press, REC 10 s.",
+    },
+    {
+        .name   = "3 size",
+        .priv   = &test_k4_size,
+        .max    = 2,
+        .choices = CHOICES("1920x1080", "2240x1260", "2560x1440"),
+        .help   = "Size for test 3 (lossless, 1:1 from the 4K readout, 24 fps).",
+        .help2  = "1080p ~39 MB/s and 2240x1260 ~53 MB/s should run on; 2560x1440 ~70 MB/s: a few seconds.",
+    },
+    {
+        .name   = "Silent photo",
+        .select = test_silent,
+        .update = test_silent_update,
+        .help   = "Photos without the shutter moving: half-press saves a DNG of the LiveView frame.",
+        .help2  = "Size = the current readout: 1x whole view (soft), 5x band or 4K arm (1:1, sharp).",
+    },
+    {
+        .name   = "Card write size",
+        .priv   = &crx_min_write,
+        .max    = 2,
+        .choices = CHOICES("1 frame", "8 MB", "16 MB"),
+        .help   = "Lossless: how much to collect before each card write. Bigger = faster card.",
+        .help2  = "Was 1 frame: 61 MB/s; 8-16 MB writes ran 75 MB/s (M02-1732). Waits only with 4+ free slots.",
+    },
+    {
+        .name   = "Show full menu",
+        .priv   = &test_ui,
+        .max    = 1,
+        .select = test_ui_toggle,
+        .choices = CHOICES("ON", "OFF"),
+        .help   = "OFF here = tests only (ML's other menus hidden). Press to switch.",
+    },
+};
+
+static MENU_SELECT_FUNC(raw_preset_select)
+{
+    if (!RAW_IS_IDLE) return;
+    menu_numeric_toggle(&raw_preset, delta, 0, RAW_PRESET_COUNT - 1);
+    raw_preset_apply(raw_preset);
+}
+
+static MENU_UPDATE_FUNC(raw_preset_update)
+{
+    int wide = raw_info.width > 3000;           /* 1:1 readouts: 4K movie or x5 */
+    int need5x = 0;
+    switch (raw_preset)
+    {
+        case 0:
+            MENU_SET_HELP("Pick a preset. BEST = every pixel read, sharpest. SOFT = skips lines.");
+            return;
+        case 1:
+            MENU_SET_HELP("Sharpest wide image: 2560x1090 cinema 2.35:1, 12-bit lossless, ~45 MB/s.");
+            need5x = 1; break;
+        case 2:
+            MENU_SET_HELP("Sharp 1080p 16:9, 12-bit lossless, ~34 MB/s: most card headroom.");
+            need5x = 1; break;
+        case 3:
+            MENU_SET_HELP("Sharp 1080p 16:9, 14-bit lossless: most room to grade shadows. ~42 MB/s.");
+            need5x = 1; break;
+        case 4:
+            MENU_SET_HELP("Biggest: 2880x1168, ~72 MB/s. Ran 16 s fine (M30-2028); may stop on a slow card.");
+            need5x = 1; break;
+        case 5:
+            MENU_SET_HELP("Movie mode, Canon movie size 4K 23.98. 1:1 crop, 10-bit, 62 MB/s.");
+            if (!is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch to movie mode, Canon movie size 4K.");
+            else if (lv && !wide) MENU_SET_WARNING(MENU_WARN_ADVICE, "Set Canon movie size to 4K (no magnify).");
+            return;
+        case 6:
+            MENU_SET_HELP("Whole sensor 3:2, but 1 row in 5: soft, moire. Stretch 1.67x in post.");
+            if (is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch the camera to photo mode (M).");
+            return;
+        case 7:
+            MENU_SET_HELP("59.94 fps for 2.5x slow motion. 1 row in 5: soft. Stretch 1.67x in post.");
+            if (is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch the camera to photo mode (M).");
+            else if (lv && lv_dispsize > 1) MENU_SET_WARNING(MENU_WARN_ADVICE, "Leave magnify (x5 tops out at 29.97).");
+            return;
+        case PRESET_LL4K:
+            MENU_SET_HELP("Movie mode, Canon size 4K. 1080p 1:1, 12-bit lossless, ~40 MB/s. New: restart if it stalls.");
+            if (!is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch to movie mode, Canon movie size 4K.");
+            else if (lv && !wide) MENU_SET_WARNING(MENU_WARN_ADVICE, "Set Canon movie size to 4K (no magnify).");
+            return;
+        case 8:
+            MENU_SET_HELP("Movie mode, Canon movie size FHD. Whole 16:9 view, 1 row in 3: soft.");
+            if (!is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch to movie mode, Canon movie size FHD.");
+            else if (lv && wide) MENU_SET_WARNING(MENU_WARN_ADVICE, "Set Canon movie size to FHD (this is 4K).");
+            return;
+        default:
+            if (raw_preset >= PRESET_T1 && raw_preset < PRESET_T1 + (int) COUNT(raw_tests))
+            {
+                int t = raw_preset - PRESET_T1;
+                MENU_SET_HELP("%s", raw_tests[t].help);
+                if (raw_tests[t].movie)
+                {
+                    if (!is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch to movie mode, Canon movie size 4K.");
+                    else if (lv && !wide) MENU_SET_WARNING(MENU_WARN_ADVICE, "Set Canon movie size to 4K.");
+                    else if (m4k_n_failed && movie4k_fps == 2)
+                        MENU_SET_WARNING(MENU_WARN_ADVICE, "x2 frame patch failed (no free patch page): panel ISO to Canon/auto, restart.");
+                    else if ((m4k_entry || m4k_n_on) && !m4k_ready)
+                        MENU_SET_WARNING(MENU_WARN_ADVICE, "Now set Canon movie size to FHD, then back to 4K: applies the frame rate.");
+                    return;
+                }
+                if (t == 6 || t == 7)
+                {
+                    if (is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch the camera to photo mode (M).");
+                    else if (lv && lv_dispsize > 1) MENU_SET_WARNING(MENU_WARN_ADVICE, "Leave magnify (1x).");
+                    return;
+                }
+                need5x = 1;
+            }
+            break;
+        case PRESET_OGP:
+            MENU_SET_HELP("Not working yet: the sensor still sends 838 rows, so the picture repeats.");
+            MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Off for now (2026-12-01 test). Use the OpenGate preset.");
+            return;
+    }
+    if (need5x)
+    {
+        if (is_movie_mode()) MENU_SET_WARNING(MENU_WARN_ADVICE, "Switch the camera to photo mode (M), manual focus.");
+        else if (lv && lv_dispsize == 1) MENU_SET_WARNING(MENU_WARN_ADVICE, "Press magnify for 5x. The outline shows the recorded area.");
+    }
+}
+
+static MENU_UPDATE_FUNC(timelapse_update)
+{
+    int ms = TIMELAPSE_MS;
+    if (!ms) return;
+    /* 1 minute of shooting = 60000/ms frames = that / 24 s of video */
+    int per_min = 60000 / ms;
+    MENU_SET_RINFO("1 min = %d.%ds video", per_min / 24, (per_min % 24) * 10 / 24);
+    if (shooting_mode != SHOOTMODE_M || lens_info.raw_iso == 0)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Set M mode, manual ISO and WB, or the timelapse will flicker.");
+}
+
+/* M50 sensor gain TEST (2026-11-29, ISOFIND.TXT): CMOS reg 0x2d is the analog gain, 7 levels
+ * 3, 11113, .. 66663 (one digit per channel group), with 0x33 / 0x34..0x37 switched alongside.
+ * Canon's LV auto-brightness drives it (it moved with shutter at fixed ISO too). ROM 0xe0b3a93c
+ * holds 5 tables of 7 (0x2d, 0x33) pairs: levels 0..6 only (= ISO 100..6400 analog, 1 stop each,
+ * presumably); the table at 0xe0b3aa1c lowers one digit at high gain (44040 / 33 1131): per
+ * channel-group gain, i.e. the sensor can do Dual-ISO-like mixed gains. The values sit
+ * in the accum list P + mode * 0x6c + 0x2f14 (P = *(0xeedc + 0x18), mode from SensorMode) and go
+ * to the sensor via FUN_e0824d02 (list of (reg << 22) | value, 0xffffffff ends it).
+ * Here: patch Canon's gain table so every step is our gain (see the no-flash note below).
+ * RAM only, not saved: a restart (or "Canon") gives Canon its gain back. */
+static int sensor_gain = 0;     /* 0 = Canon, 1..7 = level 0..6 */
+static int sensor_gain_sends = 0;
+static const uint32_t sg_34[7] = { 0x1111, 0x1111, 0x1010, 0xf0f, 0xf0f, 0xf0f, 0xe0e };
+/* A gain setting = 4 digits of 0x2d (one per channel group, bits 4..19; Canon's own mixed entry
+ * 044040 shows they can differ) + 0x33, which follows the digits one nibble each (digit <= 2 ->
+ * 3, else 1: 3333 / 1111 / Canon's 1131 for 4404) + the 0x34..0x37 set of one step (Canon uses
+ * the high step's set for its mixed entry).
+ * Dual ISO probe (choice 8): which digit drives which sensor lines? It holds each pattern for
+ * 1 s, cycling; one take + contrib/m50/dualiso_probe.py on the PC shows it.
+ * Dual ISO (9..11): digits A,B at the base gain, C,D at the high gain, like ML's 200D
+ * dual_iso ("0xRRR ABCD 0", alternate ISO in C,D). The probe confirms that mapping. */
+static int sg_auto_level;   /* (tentative definition above) */
+static const uint16_t sg_probe_nib[6] = { 0x0000, 0x4000, 0x0400, 0x0040, 0x0004, 0x4444 };
+static const uint16_t sg_dual_nib[3] = { 0x0033, 0x0044, 0x1144 };   /* 100/800, 100/1600, 200/1600 */
+
+static uint32_t sg_nib_33(uint32_t nib)
+{
+    uint32_t v = 0;
+    for (int d = 0; d < 4; d++)
+        v |= (((nib >> (d * 4)) & 15) <= 2 ? 3u : 1u) << (d * 4);
+    return v;
+}
+
+static int sg_nib_max(uint32_t nib)
+{
+    int m = 0;
+    for (int d = 0; d < 4; d++) m = MAX(m, (int) ((nib >> (d * 4)) & 15));
+    return MIN(m, 6);
+}
+
+/* the gain the sensor should get now: 0 = leave Canon's. nib = 4 digits, step = 0x34.. set */
+static int sg_setting(uint32_t *nib, int *step)
+{
+    if (sensor_gain >= 1 && sensor_gain <= 7)
+        *nib = 0x1111 * (sensor_gain - 1);
+    else if (sensor_gain == SG_PROBE)
+        *nib = sg_probe_nib[(get_ms_clock() / 1000) % 6];
+    else if (sensor_gain > SG_PROBE && sensor_gain < SG_AUTO)
+        *nib = sg_dual_nib[sensor_gain - SG_PROBE - 1];
+    else if (sensor_gain == SG_AUTO)
+        *nib = 0x1111 * sg_auto_level;
+    else
+        return 0;
+    *step = sg_nib_max(*nib);
+    return 1;
+}
+
+static int sg_values(uint32_t *v2d, uint32_t *v33, uint32_t *v34)
+{
+    uint32_t nib; int step;
+    if (!sg_setting(&nib, &step)) return 0;
+    *v2d = (nib << 4) | 3;
+    *v33 = sg_nib_33(nib);
+    *v34 = sg_34[step];
+    return 1;
+}
+
+int raw_sensor_gain_is_dual()
+{
+    return sensor_gain > SG_PROBE && sensor_gain < SG_AUTO;
+}
+
+/* ML auto gain: keep the brightest 0.5 % of the recorded area 0.7..3 stops under clipping
+ * (exposure assistant numbers; up a level above 3 stops of room), 1 stop at a time, every 1.5 s at most,
+ * only while idle: a take keeps the level it started with, so the clip never pumps. */
+static int expo_room_x10, expo_clip_x10, expo_valid;
+static void sg_auto_step()
+{
+    static int last_ms = 0;
+    if (sensor_gain != SG_AUTO || !RAW_IS_IDLE || !expo_valid) return;
+    int now = get_ms_clock();
+    if (now - last_ms < 1500) return;
+    int g = sg_auto_level;
+    if ((expo_room_x10 < 7 || expo_clip_x10 > 3) && g > 0) g--;
+    else if (expo_room_x10 > 20 + 10 && g < 6) g++;      /* > 3 stops of room: one up */
+    if (g != sg_auto_level)
+    {
+        sg_auto_level = g;
+        last_ms = now;
+        expo_valid = 0;     /* wait for a fresh measurement at the new level */
+    }
+}
+
+#define SG_CMOS_WRITE_LIST 0xe0824d03
+#define SG_W(reg, val) ((((uint32_t) (reg)) << 22) | ((val) & 0x3fffff))
+static uint32_t sg_saved[6];
+static int sg_have_saved = 0;
+static uint32_t sg_list[8];
+
+/* No-flash version (2026-11-30, ROM0 RE): Canon builds the gain part of the accum list in
+ * FUN_e0824612, from
+ *   - the ROM gain table 0xe0b3a93c (5 sections x 7 steps of {0x2d, 0x33} words), and
+ *   - 7 RAM arrays of 7 pointers at 0x8b918 + k * 0x1c, each pointing to 4 words for
+ *     0x34..0x37, indexed by the same gain step.
+ * Canon's auto gain only picks a step. So: make every step of the ROM table say our gain (one
+ * MMU data patch, no code hook) and point every RAM pointer at our step's 0x34..0x37 set
+ * (plain RAM writes, no MMU). Whatever step Canon picks, the sensor gets our gain: no flash.
+ * Two 64k ROM pages can be remapped (ML_MMU_REMAP_PAGES, platform/M50.110/internals.h): this
+ * table + rawdump's readout hook fit together. If others (Open Gate tests) hold both, the table
+ * patch fails and the 20 ms re-send below is the fallback.
+ * Still photos taken while this is on get the ML gain too. */
+#define SG_TAB 0xe0b3a93c
+#define SG_TAB_N 35
+#define SG_PTRS 0x8b918
+static int sg_tab_on = 0, sg_tab_err = 0, sg_ptr_on = 0;
+static uint32_t sg_tab_2d = 0;                /* 0x2d nibble pattern currently in the table */
+static uint32_t sg_ptr_saved[49];
+
+static int sg_ptr_ok(uint32_t p)
+{
+    if (p & 3) return 0;
+    /* 2026-11-30 on camera: Canon's are uncached RAM (0x40d1fba8 = 0xd1fba8 | 0x40000000) */
+    if (!((p >= 0x1000 && p < 0x80000000) || (p >= 0xe0000000 && p < 0xe2000000))) return 0;
+    for (int i = 0; i < 4; i++)
+        if (((volatile uint32_t *) p)[i] > 0x3fffff) return 0;
+    return 1;
+}
+
+/* point all 7 steps of each companion array at step g (g < 0: give Canon's back).
+ * Canon may refill these arrays (mode change): an entry that no longer holds what ML wrote is
+ * Canon's again, so it is re-read before writing and never "restored" over. */
+static int sg_ptr_g = -1;
+static void sg_ptr_set(int g)
+{
+    volatile uint32_t *a = (volatile uint32_t *) SG_PTRS;
+    if (sg_ptr_on)
+    {
+        /* entries Canon rewrote since: take them as Canon's new values */
+        for (int i = 0; i < 49; i++)
+            if (a[i] != sg_ptr_saved[(i / 7) * 7 + sg_ptr_g] && sg_ptr_ok(a[i]))
+                sg_ptr_saved[i] = a[i];
+    }
+    if (g < 0)
+    {
+        if (sg_ptr_on)
+            for (int i = 0; i < 49; i++)
+                if (a[i] == sg_ptr_saved[(i / 7) * 7 + sg_ptr_g])
+                    a[i] = sg_ptr_saved[i];
+        sg_ptr_on = 0;
+        sg_ptr_g = -1;
+        return;
+    }
+    if (!sg_ptr_on)
+    {
+        for (int i = 0; i < 49; i++)
+        {
+            if (!sg_ptr_ok(a[i]))
+            {
+                /* expected since 2026-11-30 (the arrays aren't what the RE suggested; the table
+                 * patch alone gives no-flash ISO): say it once per boot, not on every change */
+                static int said = 0;
+                if (!said++) printf("Sensor gain: companion pointer %d = %x unexpected, left alone (once)\n", i, a[i]);
+                return;
+            }
+            sg_ptr_saved[i] = a[i];
+        }
+    }
+    for (int k = 0; k < 7; k++)
+        for (int i = 0; i < 7; i++)
+            a[k * 7 + i] = sg_ptr_saved[k * 7 + g];
+    sg_ptr_on = 1;
+    sg_ptr_g = g;
+}
+
+/* write the 0x2d digits (bits 4..19, low flag nibble kept per entry) and 0x33 into every step */
+static int sg_tab_set(uint32_t nib2d, uint32_t v33)
+{
+    static uint8_t ov[SG_TAB_N * 8], nv[SG_TAB_N * 8];
+    if (sg_tab_on && sg_tab_2d == nib2d) return 0;
+    if (sg_tab_on) { unpatch_memory(SG_TAB); sg_tab_on = 0; }
+    memcpy(ov, (void *) SG_TAB, sizeof(ov));
+    memcpy(nv, ov, sizeof(nv));
+    for (int i = 0; i < SG_TAB_N; i++)
+    {
+        uint32_t *w = (uint32_t *) nv + i * 2;
+        if ((w[0] >> 22) != 0x2d || (w[1] >> 22) != 0x33) return -100 - i;
+        w[0] = (w[0] & ~0xffff0u) | ((nib2d & 0xffff) << 4);
+        w[1] = (0x33 << 22) | v33;
+    }
+    struct patch p = { .addr = (uint8_t *) SG_TAB, .old_values = ov, .new_values = nv,
+                       .size = sizeof(nv), .description = "mlv_lite: sensor gain table",
+                       .is_instruction = 0 };
+    int err = apply_patches(&p, 1);
+    if (!err) { sg_tab_on = 1; sg_tab_2d = nib2d; }
+    return err;
+}
+
+static void sg_tab_off()
+{
+    if (sg_tab_on) unpatch_memory(SG_TAB);
+    sg_tab_on = 0;
+    sg_ptr_set(-1);
+}
+
+static volatile uint32_t *sg_find_list()
+{
+    uint32_t P = *(volatile uint32_t *) (0xeedc + 0x18);
+    uint32_t smode = *(volatile uint32_t *) (0xef24 + 8);
+    if (P < 0x1000 || P >= 0x60000000 || smode >= 14) return 0;
+    uint32_t mode = *(volatile uint32_t *) (0xe0b3ab64 + smode * 4 + 0xa8);
+    if (mode >= 14) return 0;
+    return (volatile uint32_t *) (P + mode * 0x6c + 0x2f14);
+}
+
+/* index of reg in the accum list, -1 if absent */
+static int sg_idx(volatile uint32_t *l, int reg)
+{
+    for (int i = 0; i < 27; i++)
+    {
+        if (l[i] == 0xffffffff) return -1;
+        if ((int)(l[i] >> 22) == reg) return i;
+    }
+    return -1;
+}
+
+static void sg_apply(volatile uint32_t *l, const uint32_t v[6])
+{
+    static const int regs[6] = { 0x2d, 0x33, 0x34, 0x35, 0x36, 0x37 };
+    int n = 0;
+    for (int k = 0; k < 6; k++)
+    {
+        int i = sg_idx(l, regs[k]);
+        if (i < 0) continue;
+        l[i] = SG_W(regs[k], v[k]);
+        sg_list[n++] = l[i];
+    }
+    sg_list[n] = 0xffffffff;
+    if (n) ((void (*)(uint32_t *)) SG_CMOS_WRITE_LIST)(sg_list);
+    sensor_gain_sends++;
+}
+
+static void sensor_gain_task()
+{
+    int last = 0;
+    uint32_t last_nib = 0xffffffff;
+    TASK_LOOP
+    {
+        msleep((sensor_gain && !sg_tab_on) || sensor_gain == SG_PROBE ? 20 : 200);
+        if (!is_camera("M50", "*")) break;
+
+        if (!sensor_gain)
+        {
+            if (last)
+            {
+                sg_tab_off();
+                volatile uint32_t *l = sg_find_list();
+                if (l && sg_have_saved) sg_apply(l, sg_saved);
+                printf("Sensor gain: back to Canon (2d=%x)\n", sg_saved[0]);
+                last = 0; last_nib = 0xffffffff;
+            }
+            continue;
+        }
+
+        volatile uint32_t *l = (lv && !gui_menu_shown()) || sensor_gain != last ? sg_find_list() : 0;
+        if (!l) continue;
+        int i2d = sg_idx(l, 0x2d);
+        if (i2d < 0) continue;
+
+        if (!last)
+        {
+            /* remember Canon's values to give back */
+            static const int regs[6] = { 0x2d, 0x33, 0x34, 0x35, 0x36, 0x37 };
+            for (int k = 0; k < 6; k++)
+            {
+                int i = sg_idx(l, regs[k]);
+                sg_saved[k] = i >= 0 ? (l[i] & 0x3fffff) : 0;
+            }
+            sg_have_saved = 1;
+        }
+
+        sg_auto_step();
+        uint32_t nib; int step;
+        if (!sg_setting(&nib, &step)) { last = sensor_gain; continue; }
+        uint32_t w2d = (nib << 4) | 3, w33 = sg_nib_33(nib), w34 = sg_34[step];
+
+        if (nib != last_nib)
+        {
+            /* make every step of Canon's table / companion pointers say this gain.
+             * Not for the probe: it changes every second, also mid-take, and each table
+             * patch syncs caches on both cores; the probe just sends (a plain wall does
+             * not make Canon's auto gain move anyway). */
+            if (sensor_gain == SG_PROBE) { sg_tab_off(); sg_tab_err = 0; }
+            else
+            {
+                sg_tab_err = sg_tab_set(nib, w33);
+                sg_ptr_set(step);
+            }
+            if (sensor_gain != last || sensor_gain != SG_PROBE)
+                printf("Sensor gain: %s 2d digits %04x (Canon had %x), table %s (%d), companions %s, SensorMode %d\n",
+                       sensor_gain == SG_PROBE ? "Dual ISO probe" : raw_sensor_gain_is_dual() ? "Dual ISO" : "level",
+                       nib, l[i2d] & 0x3fffff, sg_tab_on ? "patched" : "FAILED", sg_tab_err,
+                       sg_ptr_on ? "set" : "left", *(volatile uint32_t *) (0xef24 + 8));
+        }
+        /* Canon only re-reads the table when its step changes: push ours now, and again
+         * whenever the list holds something else (fallback when the table patch failed) */
+        if (nib != last_nib || (l[i2d] & 0xffff0) != (w2d & 0xffff0))
+        {
+            uint32_t v[6] = { w2d, w33, w34, w34, w34, w34 };
+            /* keep the entry's own flag nibble */
+            v[0] = (w2d & ~0xfu) | (l[i2d] & 0xf);
+            sg_apply(l, v);
+        }
+        last = sensor_gain;
+        last_nib = nib;
+    }
+}
+
+/* ISO sweep: one short take per ML gain level (~ISO 100 .. 6400) of whatever the camera points at,
+ * so contrib/m50/card.sh report --stops can measure what each level really is. Takes are started
+ * and stopped with fake REC presses through the normal REC path, so every guard applies. Photo LV
+ * only, idle only; nothing is drawn mid-take (status goes to the console). */
+static volatile int iso_sweep_running = 0;
+static void iso_sweep_task()
+{
+    int saved = sensor_gain;
+    iso_sweep_running = 1;
+    printf("ISO sweep: start\n");
+    gui_stop_menu();
+    msleep(1500);
+    for (int g = 1; g <= 7 && iso_sweep_running; g++)
+    {
+        if (!lv || is_movie_mode() || !raw_video_enabled || !RAW_IS_IDLE) { printf("ISO sweep: not ready, stop\n"); break; }
+        if (raw_info.height == 0 || raw_info.height == 1164 || raw_info.height == 2202) { printf("ISO sweep: LV raw %dx%d, stop\n", raw_info.width, raw_info.height); break; }
+        sensor_gain = g;
+        msleep(2500);                         /* table patch + a few frames at the new gain */
+        module_send_keypress(MODULE_KEY_REC);
+        int t0 = get_ms_clock();
+        while (!RAW_IS_RECORDING && get_ms_clock() - t0 < 5000) msleep(50);
+        if (!RAW_IS_RECORDING) { printf("ISO sweep: take %d did not start, stop\n", g); break; }
+        t0 = get_ms_clock();
+        while (RAW_IS_RECORDING && frame_count < 36 && get_ms_clock() - t0 < 4000) msleep(50);
+        if (RAW_IS_RECORDING) module_send_keypress(MODULE_KEY_REC);
+        t0 = get_ms_clock();
+        while (!RAW_IS_IDLE && get_ms_clock() - t0 < 30000) msleep(100);
+        if (!RAW_IS_IDLE) { printf("ISO sweep: take %d did not stop, stop\n", g); break; }
+        printf("ISO sweep: ~ISO %d done\n", 100 << (g - 1));
+        msleep(1000);
+    }
+    sensor_gain = saved;
+    iso_sweep_running = 0;
+    printf("ISO sweep: end\n");
+    NotifyBox(4000, "ISO sweep done: card.sh report --stops on the PC");
+}
+
+static MENU_SELECT_FUNC(iso_sweep_start)
+{
+    if (iso_sweep_running) { iso_sweep_running = 0; return; }   /* second press: stop after this take */
+    if (!lv || is_movie_mode() || !raw_video_enabled || !RAW_IS_IDLE)
+    {
+        NotifyBox(3000, "ISO sweep: photo mode, LiveView, RAW video on");
+        return;
+    }
+    task_create("iso_sweep", 0x1e, 0x1000, iso_sweep_task, 0);
+}
+
+static MENU_UPDATE_FUNC(iso_sweep_update)
+{
+    MENU_SET_VALUE(iso_sweep_running ? "running (select to stop)" : "");
+    MENU_SET_WARNING(MENU_WARN_INFO, "7 takes of ~1.5 s, ISO 100..6400, ~25 s. Keep camera and scene still; nothing should clip at 6400.");
+}
+
+static MENU_UPDATE_FUNC(sensor_gain_update)
+{
+    if (sensor_gain == SG_PROBE)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Probe: record a 10 s lossless take of an evenly lit wall, then set Canon (auto).");
+    else if (sensor_gain == SG_AUTO)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "ML auto: now ~ISO %d. Steps 1 stop at a time while idle; holds during takes. %s",
+                         100 << sg_auto_level, sg_tab_on ? "" : "Table busy: may flash.");
+    else if (raw_sensor_gain_is_dual())
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "Dual ISO TEST: lines alternate gain; convert with card.sh import --dual. %s",
+                         sg_tab_on ? "Table patched." : "Table busy: may flash.");
+    else if (sensor_gain)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "TEST: %s, %d sends. Restart or Canon (auto) undoes.",
+                         sg_tab_on ? (sg_ptr_on ? "no-flash table in" : "table in, companions left")
+                                   : sg_tab_err ? "table busy (ML patch slots full, rawdump test?): re-send mode, may flash" : "starting",
+                         sensor_gain_sends);
+}
+
+static MENU_UPDATE_FUNC(photo_lv_shutter_update)
+{
+    if (!lv || !photo_lv_24p()) return;
+    int floor = photo_lv_min_ac();
+    if (!floor) return;
+    int min_x10 = floor * 3600 / (photo_lv_timer_b_now() + 1);
+    if (photo_lv_shutter)
+    {
+        int want = photo_lv_angle_x10[COERCE(photo_lv_shutter, 0, COUNT(photo_lv_angle_x10) - 1)];
+        if (want < photo_lv_angle_used_x10())
+            MENU_SET_WARNING(MENU_WARN_INFO, "Using %d deg here: shorter leaves the bottom of the frame black.", photo_lv_angle_used_x10() / 10);
+    }
+    else
+        MENU_SET_WARNING(MENU_WARN_INFO, "Canon's choice, but at least %d deg here (shorter = black bottom rows).", (min_x10 + 9) / 10);
+}
+
+static MENU_UPDATE_FUNC(photo_lv_fps_update)
+{
+    if (photo_lv_fps == PHOTO_LV_FPS_OFF) return;
+    int want = photo_lv_fps_x1000[PHOTO_LV_FPS_IDX];
+    int now = rec_fps_x1000();
+    if (lv && !is_movie_mode() && photo_lv_tab_entry && now + 50 < want)
+        MENU_SET_WARNING(MENU_WARN_ADVICE, "This readout tops out at %d.%02d fps (rows / crop): capped.",
+                         now / 1000, now % 1000 / 10);
+    else if (want > 30000)
+        MENU_SET_WARNING(MENU_WARN_INFO, "Slow motion: plays at %d fps; conform to 23.976 in the editor for %d.%dx slow-mo.",
+                         want / 1000, want / 23976, (want % 23976) * 10 / 23976);
+    else if (want < 23000)
+        MENU_SET_WARNING(MENU_WARN_INFO, "Experimental low rate: check the clip for a dark band at the bottom.");
+}
+
 static struct menu_entry raw_video_menu[] =
 {
     {
@@ -4495,6 +5873,79 @@ static struct menu_entry raw_video_menu[] =
         .help = "Record RAW video (MLV format, no sound, basic metadata).",
         .help2 = "Press LiveView to start recording.",
         .children =  (struct menu_entry[]) {
+            {
+                .name = "Quick setup",
+                .priv = &raw_preset,
+                .max = RAW_PRESET_COUNT - 1,
+                .select = raw_preset_select,
+                .update = raw_preset_update,
+                .choices = CHOICES("Custom", "BEST 2.5K wide (5x)", "BEST 1080p (5x)",
+                                   "BEST 1080p 14-bit (5x)", "MAX 2.8K wide (5x)",
+                                   "GOOD 1080p (4K movie)", "SOFT Open Gate",
+                                   "SOFT 60p slow motion", "SOFT 1080p full view",
+                                   "TEST Open Gate 3x3",
+                                   "BEST 3K wide (5x)", "BEST 4K band 15 fps (5x)", "MAX 4K band 20 fps (5x)",
+                                   "MAX 3.5K wide (5x)", "TEST 1440p 24 fps (4K movie)", "TEST 1620p 12 fps (4K movie)",
+                                   "T7 60p shutter floor", "T8 4K photo 2560x1440",
+                                   "BEST 1080p lossless (4K movie)"),
+                .help2 = "Sets the RAW options; Canon's mode is up to you (see the line above).",
+            },
+            {
+                .name = "Sensor gain (TEST)",
+                .priv = &sensor_gain,
+                .max = SG_CHOICES - 1,
+                .update = sensor_gain_update,
+                .choices = CHOICES("Canon (auto)", "~ISO 100", "~ISO 200", "~ISO 400", "~ISO 800", "~ISO 1600", "~ISO 3200", "~ISO 6400",
+                                   "Dual ISO probe", "Dual ISO 100/800", "Dual ISO 100/1600", "Dual ISO 200/1600",
+                                   "ML auto (no flash)"),
+                .help = "Sensor analog gain (CMOS 0x2d, Canon's 7-step ROM table) instead of Canon's LV auto gain.",
+                .help2 = "TEST, not saved: a restart gives Canon its gain back. 1 step = 1 stop (to be measured).",
+            },
+            {
+                .name = "ISO sweep (test)",
+                .select = iso_sweep_start,
+                .update = iso_sweep_update,
+                .help = "Records one short take at each ML ISO level (100..6400), for card.sh report --stops.",
+                .help2 = "Photo mode, LiveView. Point at a still, evenly lit, dim scene. Select again to stop.",
+            },
+            {
+                .name = "On-screen panel",
+                .priv = &raw_panel,
+                .max = 2,
+                .choices = CHOICES("OFF", "M.Fn opens it", "Always shown"),
+                .help = "Buttons over LiveView: preset, FPS, ISO, format, timelapse, frame outline.",
+                .help2 = "M.Fn: open. Left/right: pick. Up/SET/dial: change. M.Fn again: full ML menu.",
+            },
+            {
+                .name = "Recording frame",
+                .priv = &raw_frame_outline,
+                .max = 1,
+                .help = "White/black outline on Canon's LiveView = exactly the area being recorded.",
+                .help2 = "Photo mode 1x and 5x. Any INFO screen. Hidden during a take (frozen).",
+            },
+            {
+                .name = "Exposure assistant",
+                .priv = &raw_banner_expo,
+                .max = 1,
+                .help = "Banner line 2: stops left before the sensor clips, from the raw data.",
+                .help2 = "Aim for 0.3-1 stop to spare (ETTR); darker = more noise in the shadows.",
+            },
+            {
+                .name = "Timelapse",
+                .priv = &raw_timelapse,
+                .max = COUNT(timelapse_ms) - 1,
+                .choices = CHOICES(TIMELAPSE_CHOICES),
+                .update = timelapse_update,
+                .help = "RAW timelapse: keeps 1 frame every N seconds, plays back at 24 fps.",
+                .help2 = "Use manual exposure, ISO and WB (flicker). Same presets and crops apply.",
+            },
+            {
+                .name = "Status banner",
+                .priv = &raw_banner,
+                .max = 1,
+                .help = "Top of LiveView: what will be recorded, and what needs attention.",
+                .help2 = "While recording: time, size, buffer, card time left (and timelapse progress).",
+            },
             {
                 .name = "Resolution",
                 .priv = &resolution_index_x,
@@ -4520,15 +5971,27 @@ static struct menu_entry raw_video_menu[] =
             {
                 .name       = "Photo mode LV FPS",
                 .priv       = &photo_lv_fps,
-                .max        = 2,
-                .choices    = CHOICES("23.976", "29.97", "OFF (60, skip 1/2)"),
-                .help       = "Sensor frame rate in photo-mode LV (timer B 0xD04061A4 rewritten every frame).",
-                .help2      = "OFF = Canon's 59.94, every 2nd frame recorded (29.97p).",
+                .max        = 13,
+                .update     = photo_lv_fps_update,
+                .choices    = CHOICES("23.976", "29.97", "OFF (60, skip 1/2)", "25", "24.000",
+                                      "50 (slow-mo)", "59.94 (slow-mo)", "48", "20", "15", "12",
+                                      "72 (Short 1x)", "80 (Short 1x)", "96 (Short 1x)"),
+                .help       = "Sensor frame rate in photo-mode LV (sensor timer set every frame).",
+                .help2      = "50/59.94: real high-speed RAW at 1x. 72-96 need rawdump Short 1x (fewer rows).",
+            },
+            {
+                .name       = "4K movie FPS (TEST)",
+                .priv       = &movie4k_fps,
+                .max        = 4,
+                .choices    = CHOICES("Canon", "15", "12", "10", "20"),
+                .help       = "Movie mode, Canon size 4K: slower sensor frame rate for a tall 1:1 crop.",
+                .help2      = "4368x2202 1:1 readout. 15 fps: 2560x1440 10-bit fits the card. Don't press Canon's REC.",
             },
             {
                 .name       = "Shutter angle",
                 .priv       = &photo_lv_shutter,
                 .max        = 9,
+                .update     = photo_lv_shutter_update,
                 .choices    = CHOICES("Canon (auto)", "45 (1/192)", "90 (1/96)", "120 (1/72)", "144 (1/60)",
                                       "172.8 (1/50)", "180 (1/48)", "216 (1/40)", "270 (1/32)", "345 (1/25)"),
                 .help       = "RAW shutter angle in photo-mode LV (1/x shown for 23.976; 30p is faster).",
@@ -4569,6 +6032,14 @@ static struct menu_entry raw_video_menu[] =
                               "14-bit compressed with Canon's Lossless JPEG. Recommended ISO < 100.\n"
                               "Signal divided by 4 before compression. Recommended ISO 100-1600.\n"
                               "Signal divided by 8/16/32/64 before compression, depending on ISO.\n"
+            },
+            {
+                .name       = "Lossless in movie mode",
+                .priv       = &lossless_movie,
+                .max        = 1,
+                .update     = lossless_movie_update,
+                .help       = "DISABLED: in movie mode Canon keeps the encoder busy (warm-up 1.7 s or",
+                .help2      = "timeout, 0 frames, 2026-11-28). This switch does nothing. Use photo mode (Open Gate / 5x).",
             },
             {
                 .name = "Preview",
@@ -4736,9 +6207,19 @@ unsigned int raw_rec_keypress_cbr(unsigned int key)
         /* M50 photo mode: a REC press before ML is ready goes to Canon, which starts H.264 and switches
          * LV raw to 2096x1164; RECORDING_H264 stays 0 then (2026-11-06, MVI_8345/8346). The next press
          * started RAW on top of it (encoder timeout -15, assert, H.264 could not be stopped). */
+        /* x5 zoom too: REC before Canon's LV raw exists would start with a 0-line frame */
+        if (PHOTO_LV_LAZY_ALLOC && RAW_IS_IDLE && lv_dispsize > 1 && raw_info.height == 0)
+        {
+            printf("REC: LV raw not ready yet (x%d)\n", lv_dispsize);
+            NotifyBox(2000, "RAW not ready, press REC again");
+            return 0;
+        }
         if (PHOTO_LV_LAZY_ALLOC && RAW_IS_IDLE && lv_dispsize == 1)
         {
-            if (raw_info.height > 1000)
+            /* Canon's own movie path in photo mode is 2096x1164 (or the 4K one); a taller photo LV
+             * from the Open Gate 3x3 test (rawdump, 1370 rows) is ours to record */
+            /* except Canon's 4K readout forced into photo LV by rawdump (test 3 / T8): ours */
+            if ((raw_info.height == 1164 || raw_info.height == 2202) && !(raw_info.height == 2202 && rawdump_k4_state() == 2))
             {
                 printf("REC: Canon movie LV in photo mode (%dx%d), key goes to Canon\n", raw_info.width, raw_info.height);
                 NotifyBox(3000, "RAW off: Canon movie is on. REC stops it.");
@@ -4864,6 +6345,8 @@ unsigned int raw_rec_keypress_cbr(unsigned int key)
     return 1;
 }
 
+static int panel_key(struct event *e);
+
 static REQUIRES(GuiMainTask)
 unsigned int raw_rec_keypress_cbr_raw(unsigned int raw_event)
 {
@@ -4884,8 +6367,32 @@ unsigned int raw_rec_keypress_cbr_raw(unsigned int raw_event)
      * (full-shutter code unknown on M50, needed to block captures) */
     if (PHOTO_LV_LAZY_ALLOC && !RAW_IS_IDLE)
     {
-        printf("rec event 0x%x %s\n", event->param, IS_FAKE(event) ? "(fake)" : "");
+        /* every console line is a card write mid-take (console_task appends CONSOLE.LOG every
+         * 200 ms when there is something new): only the events that get blocked are logged
+         * below (2026-12-01: 862 "rec event" lines, nearly all REC / half-press) */
+
+        /* M50 photo LV: Canon does not know a take is running, so every button does its
+         * photo-mode thing under the encoder. Moving the 5x box reset the camera; M29-1433 died
+         * 20 s in after touch (0x7f/0x80), half-shutter and a capture ("job" state). While a take
+         * runs only these get through: REC (0x61 + 0x20, to stop), half-shutter (0x5b/0x5c,
+         * autofocus) with the 0x5f/0x60 that always come with it, and 0x79 (hundreds per
+         * session, periodic: Canon's own). Everything else (touch, arrows, dials, full shutter
+         * = probably 0x5d/0x5e + 0x7b..0x7d, MENU, INFO, Play) is swallowed. Nothing is drawn
+         * (see raw_banner_task). */
+        if (!IS_FAKE(event) && is_camera("M50", "*"))
+        {
+            int p = event->param;
+            int allowed = (p == 0x20 || p == 0x61 || p == 0x5b || p == 0x5c ||
+                           p == 0x5f || p == 0x60 || p == 0x79);
+            if (!allowed)
+            {
+                if (p != 0x81) printf("rec event 0x%x blocked\n", p);
+                return 0;
+            }
+        }
     }
+
+    if (panel_key(event) == 0) return 0;
 
     int key = module_translate_key(event->param, MODULE_KEY_PORTABLE);
     return raw_rec_keypress_cbr(key);
@@ -5055,6 +6562,973 @@ static void photo_lv_setparam_pre()
         photo_lv_angle_step();
 }
 
+
+/* M50: status banner at the top of LiveView while RAW video is on and idle. Line 1 says what
+ * will be recorded, line 2 the one thing that needs attention (2026-11-29: overlays and the crop
+ * preview silently needed the clean INFO screen, crops were framed on Canon's view, a stuck
+ * encoder gave empty takes, and it was not obvious which settings record continuously). */
+#define M50_LV_OVERLAYS_MODE (*(volatile uint32_t *) 0x13CC8)   /* 3 = Canon's clean INFO screen */
+#define BANNER_Y 64      /* below Canon's top icon row */
+#define BANNER_H 40
+
+/* exposure assistant: sample the recorded window of the LV raw frame; how many stops are left
+ * above the brightest 0.5 % before the sensor clips, and how much is clipped already.
+ * (2026-11-28: the clips so far sat 2-4 stops under, which means noise.) */
+static int expo_room_x10 = 0, expo_clip_x10 = 0, expo_valid = 0;  /* (declared above too) */
+static void exposure_measure()
+{
+    expo_valid = 0;
+    if (!raw_info.buffer || !raw_info.width || !res_x || !res_y) return;
+    int black = raw_info.black_level, white = raw_info.white_level;
+    if (white <= black + 100) return;
+    static uint16_t v[2048], v2[2048];
+    int n = 0, clipped = 0;
+    int x0 = skip_x, y0 = skip_y, x1 = MIN(skip_x + res_x, raw_info.width), y1 = MIN(skip_y + res_y, raw_info.height);
+    int sx = MAX((x1 - x0) / 64, 2) & ~1, sy = MAX((y1 - y0) / 32, 2) & ~1;
+    /* Dual ISO: highlights are kept by the low-gain rows only; judge clipping there. M50 probe
+     * M01-0211 (2026-12-01): the two gains alternate in groups of 4 rows (period 8). Which group
+     * is low depends on where the recorded window starts, so both are sampled and the darker
+     * one is taken as the low-gain group. */
+    int dual = raw_sensor_gain_is_dual();
+    if (dual)
+    {
+        sy = MAX(sy, 8) & ~7;
+        int n2 = 0, clipped2 = 0;
+        uint32_t s1 = 0, s2 = 0;
+        for (int y = (y0 + 7) & ~7; y + 5 < y1 && n < 2040; y += sy)
+            for (int x = x0; x < x1 && n < 2040; x += sx)
+                for (int k = 0; k < 2; k++)     /* rows 0,1 of group 0 and rows 4,5 of group 1: both Bayer rows */
+                {
+                    int p = MAX(raw_get_pixel(x, y + k) - black, 1);
+                    int q = MAX(raw_get_pixel(x, y + 4 + k) - black, 1);
+                    v[n++] = MIN(p, 65535);   s1 += MIN(p, 65535);
+                    v2[n2++] = MIN(q, 65535); s2 += MIN(q, 65535);
+                    if (p + black >= white - 64) clipped++;
+                    if (q + black >= white - 64) clipped2++;
+                }
+        if (s2 < s1) { memcpy(v, v2, n2 * sizeof(v[0])); n = n2; clipped = clipped2; }
+    }
+    else
+    for (int y = y0; y < y1 && n < 2040; y += sy)
+        for (int x = x0; x < x1 && n < 2040; x += sx)
+            for (int k = 0; k < 2; k++)     /* a G and an R/B of each 2x2 */
+            {
+                int p = raw_get_pixel(x + k, y);
+                p = MAX(p - black, 1);
+                v[n++] = MIN(p, 65535);
+                if (p + black >= white - 64) clipped++;
+            }
+    if (n < 64) return;
+    /* brightest 0.5 %: partial selection */
+    int want = MAX(n / 200, 1), hi = 0;
+    for (int r = 0; r < want; r++)
+    {
+        int best = 0, bi = 0;
+        for (int i = 0; i < n; i++) if (v[i] > best) { best = v[i]; bi = i; }
+        hi = best; v[bi] = 0;
+    }
+    float room = log2f((float)(white - black) / (float) MAX(hi, 1));
+    expo_room_x10 = (int)(room * 10 + (room >= 0 ? 0.5f : -0.5f));
+    expo_clip_x10 = clipped * 1000 / n;      /* per mille */
+    expo_valid = 1;
+}
+
+static void raw_banner_draw()
+{
+    char l1[96], l2[96];
+    int c2 = COLOR_YELLOW;
+    l2[0] = 0;
+
+    int rx = raw_capture_info.binning_x + raw_capture_info.skipping_x;
+    int ry = raw_capture_info.binning_y + raw_capture_info.skipping_y;
+    char readout[24];
+    if (rx == 1 && ry == 1) snprintf(readout, sizeof(readout), "1:1");
+    else                   snprintf(readout, sizeof(readout), "%dx%d", rx, ry);
+
+    int fps = rec_fps_x1000();
+    int lossless = OUTPUT_COMPRESSION_REQUESTED;
+    int avg = lossless ? frame_size_uncompressed / 100 * get_estimated_compression_ratio() : max_frame_size;
+    int mbps10 = fps ? (int)((int64_t)avg * fps / 100000000) : 0;     /* MB/s x10 */
+    const char *fmt = !lossless ? (BPP == 10 ? "10b" : BPP == 12 ? "12b" : "14b")
+                    : (output_format == OUTPUT_14BIT_LOSSLESS ? "14b LL" : "12b LL");
+
+    int frames = measured_write_speed ? predict_frames(measured_write_speed * 1024 / 100 * 1024, valid_slot_count) : INT_MAX;
+    int secs = (frames != INT_MAX && fps) ? (int)((int64_t)frames * 1000 / fps) : -1;
+
+    /* minutes of recording the card still holds at this data rate (timelapse: far fewer frames) */
+    int tl = TIMELAPSE_MS;
+    int64_t bps = tl ? (int64_t) avg * 1000 / tl : (int64_t) avg * fps / 1000;
+    int64_t free_b = (int64_t) get_free_space_32k(get_shooting_card()) * 32768;
+    int card_min = bps > 0 ? (int)(free_b / bps / 60) : 0;
+    char card[24];
+    if (card_min >= 120) snprintf(card, sizeof(card), " | card %dh", card_min / 60);
+    else                 snprintf(card, sizeof(card), " | card %dm", card_min);
+    char tls[24] = "";
+    if (tl) snprintf(tls, sizeof(tls), " TL %d%ss", tl >= 1000 ? tl / 1000 : 0, tl >= 1000 ? "" : ".5");
+
+    /* ML sensor gain on: say so, it overrides Canon's ISO */
+    char gs[20] = "";
+    if (sensor_gain >= 1 && sensor_gain <= 7) snprintf(gs, sizeof(gs), " ISO~%d", 100 << (sensor_gain - 1));
+    else if (sensor_gain == SG_PROBE) snprintf(gs, sizeof(gs), " DISO probe");
+    else if (sensor_gain == SG_AUTO) snprintf(gs, sizeof(gs), " ISO~auto %d", 100 << sg_auto_level);
+    else if (raw_sensor_gain_is_dual())
+    {
+        static const char *dn[3] = { "100/800", "100/1600", "200/1600" };
+        snprintf(gs, sizeof(gs), " DISO %s", dn[sensor_gain - SG_PROBE - 1]);
+    }
+
+    snprintf(l1, sizeof(l1), "%dx%d %s %s %dp %dMB/s%s%s%s%s",
+             res_x, res_y, readout, fmt, (fps + 500) / 1000, (mbps10 + 5) / 10, gs, tls,
+             !measured_write_speed || tl ? "" : secs < 0 ? " OK" : "", card);
+
+    int clean = (M50_LV_OVERLAYS_MODE == 3);
+    if (lossless && lossless_m50_stuck())
+    {
+        snprintf(l2, sizeof(l2), "Encoder stuck: restart camera");
+        c2 = COLOR_RED;
+    }
+    else if (lossless && is_movie_mode())
+    {
+        snprintf(l2, sizeof(l2), "Lossless: photo mode only");
+        c2 = COLOR_RED;
+    }
+    else if (!clean && (lv_dispsize > 1 || (rx == 1 && ry == 1) || ry != rx))
+    {
+        snprintf(l2, sizeof(l2), "INFO until clean = true framing");
+    }
+    else if (secs >= 0 && !tl)
+    {
+        snprintf(l2, sizeof(l2), "Too fast for card: stops ~%ds", secs);
+        c2 = secs < 10 ? COLOR_RED : COLOR_YELLOW;
+    }
+    else if (tl && (shooting_mode != SHOOTMODE_M || lens_info.raw_iso == 0))
+    {
+        snprintf(l2, sizeof(l2), "Timelapse: use M + manual ISO (flicker)");
+    }
+    else if (expo_valid && expo_clip_x10 >= 5)
+    {
+        snprintf(l2, sizeof(l2), "Clipping %d.%d%%: lower exposure", expo_clip_x10 / 10, expo_clip_x10 % 10);
+        c2 = COLOR_RED;
+    }
+    else if (expo_valid)
+    {
+        int r = expo_room_x10;
+        if (r > 25)      { snprintf(l2, sizeof(l2), "Dark: %d.%d stops to spare (raise ISO/shutter)", r / 10, r % 10); c2 = COLOR_YELLOW; }
+        else if (r >= 3) { snprintf(l2, sizeof(l2), "Exposure good: %d.%d stops to spare", r / 10, r % 10); c2 = COLOR_GREEN1; }
+        else             { snprintf(l2, sizeof(l2), "Exposure at the limit (ETTR)"); c2 = COLOR_GREEN1; }
+    }
+    else if (!clean)
+    {
+        l2[0] = 0;   /* nothing urgent */
+    }
+
+    int y = BANNER_Y;
+    bmp_fill(COLOR_EMPTY, 0, y, 720, BANNER_H);
+    bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y, "%s", l1);
+    if (l2[0])
+        bmp_printf(FONT(FONT_SMALL, c2, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y + 16, "%s", l2);
+}
+
+/* M50: recording HUD in the banner spot: time, size, buffer, card left; timelapse progress */
+static void raw_rec_hud_draw(int t0)
+{
+    char l1[96], l2[96];
+    int el = (get_ms_clock() - t0) / 1000;
+    int fr = MAX(frame_count, 0);
+    int64_t wr = written_total[0];
+    int mb = (int)(wr >> 20);
+
+    int full = 0, total = 0;
+    for (int i = 0; i < total_slot_count; i++)
+    {
+        if (slots[i].status == SLOT_RESERVED) continue;
+        total++;
+        if (slots[i].status == SLOT_FULL || slots[i].status == SLOT_WRITING) full++;
+    }
+    int buf = total ? full * 100 / total : 0;
+
+    int64_t bps = el > 2 ? wr / el : 0;
+    int64_t free_b = (int64_t) get_free_space_32k(get_shooting_card()) * 32768;
+    int card_min = bps > 0 ? (int)(free_b / bps / 60) : -1;
+    char card[24] = "";
+    if (card_min >= 120)     snprintf(card, sizeof(card), " | card %dh left", card_min / 60);
+    else if (card_min >= 0)  snprintf(card, sizeof(card), " | card %dm left", card_min);
+
+    snprintf(l1, sizeof(l1), "REC %02d:%02d  %d fr  %d.%d GB  %dMB/s", el / 60, el % 60, fr,
+             mb / 1024, (mb % 1024) * 10 / 1024, el ? mb / MAX(el, 1) : 0);
+
+    int tl = TIMELAPSE_MS;
+    int c2 = buf > 70 ? COLOR_RED : buf > 40 ? COLOR_YELLOW : COLOR_GREEN1;
+    if (tl)
+    {
+        int vid10 = fr * 10000 / 23976;   /* seconds of video x10 at 23.976 */
+        int next = MAX(0, (timelapse_next_ms - get_ms_clock() + 999) / 1000);
+        snprintf(l2, sizeof(l2), "TL: %d.%ds of video, next in %ds%s", vid10 / 10, vid10 % 10, next, card);
+        c2 = COLOR_CYAN;
+    }
+    else
+    {
+        snprintf(l2, sizeof(l2), "buffer %d%%%s", buf, card);
+    }
+
+    int y = BANNER_Y;
+    bmp_fill(COLOR_EMPTY, 0, y, 720, BANNER_H);
+    bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_RED) | FONT_ALIGN_CENTER, 360, y, "%s", l1);
+    bmp_printf(FONT(FONT_SMALL, c2, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y + 16, "%s", l2);
+}
+
+/* M50: outline of the recorded area on Canon's own LiveView (any INFO screen), so framing
+ * matches the take. Photo LV only, where Canon's image fills the 720x480 screen:
+ *  - 1x: Canon shows the whole active area of the 3x5 raw frame
+ *  - 5x: Canon shows raw x 2677..3880, y 213..1015 of the 4288x1202 band (measured 2026-11-29,
+ *    zoom box at its default spot; see focus_box_get_raw_crop_offset in src/shoot.c)
+ * Hidden while ML's own true-view preview is up (that already is the recorded area). Drawn only
+ * while idle: drawing during a take crashes the camera. */
+static int rec_frame_last[4] = { 0, 0, 0, 0 };
+static int rec_frame_shown = 0;
+
+static int rec_frame_note = 0;    /* "records more than shown" line is up */
+#define REC_NOTE_Y (BANNER_Y + BANNER_H)
+
+static void rec_frame_erase()
+{
+    if (rec_frame_note) { bmp_fill(COLOR_EMPTY, 0, REC_NOTE_Y, 720, 20); rec_frame_note = 0; }
+    if (!rec_frame_shown) return;
+    int *r = rec_frame_last;
+    bmp_draw_rect(COLOR_EMPTY, r[0], r[1], r[2], r[3]);
+    bmp_draw_rect(COLOR_EMPTY, r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 2);
+    rec_frame_shown = 0;
+}
+
+static void rec_frame_draw()
+{
+    int vx, vy, vw, vh;     /* raw area Canon shows on screen */
+    /* ML's true-view preview is only on screen with Canon's clean INFO screen (global draw);
+     * raw_rec_should_preview() alone is true in every photo-LV mode (active width 2008 > 2000),
+     * which hid the outline everywhere (2026-11-29) */
+    /* 2026-11-30: but M50 has no display filters (CONFIG_DISPLAY_FILTERS), so that preview never
+     * shows and the outline was missing on the clean screen. Canon's image is the view there too. */
+    int ml_preview_visible = 0;
+    if (is_movie_mode() || ml_preview_visible || !raw_frame_outline || !res_x || !res_y)
+    {
+        rec_frame_erase();
+        return;
+    }
+    if (lv_dispsize == 5 && raw_info.width > 4000)
+    {
+        vx = 2677; vy = 213; vw = 1203; vh = 802;
+    }
+    else if (lv_dispsize == 1)
+    {
+        vx = raw_info.active_area.x1; vy = raw_info.active_area.y1;
+        vw = raw_info.active_area.x2 - vx; vh = raw_info.active_area.y2 - vy;
+    }
+    else
+    {
+        rec_frame_erase();
+        return;
+    }
+    if (vw <= 0 || vh <= 0) { rec_frame_erase(); return; }
+
+    int x = (skip_x - vx) * 720 / vw;
+    int y = (skip_y - vy) * 480 / vh;
+    int w = res_x * 720 / vw;
+    int h = res_y * 480 / vh;
+    /* 2026-11-29: Open Gate = the whole view, and the 5x crops are bigger than Canon's 5x view
+     * (1920 of 1203 raw px), so the frame sat on the screen edge = invisible. Keep it 4 px
+     * inside, and say when the take is bigger than what Canon shows. */
+    int wx10 = res_x * 10 / vw, hx10 = res_y * 10 / vh;
+    int x2 = MIN(x + w, 715), y2 = MIN(y + h, 475);
+    x = MAX(x, 4); y = MAX(y, 4);
+    w = x2 - x; h = y2 - y;
+    if (w < 8 || h < 8) { rec_frame_erase(); return; }
+
+    if (wx10 > 10 || hx10 > 10)
+    {
+        bmp_printf(FONT(FONT_SMALL, COLOR_YELLOW, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, REC_NOTE_Y,
+                   "Records %d.%dx wider, %d.%dx taller than shown",
+                   wx10 / 10, wx10 % 10, MAX(hx10, 10) / 10, MAX(hx10, 10) % 10);
+        rec_frame_note = 1;
+    }
+    else if (rec_frame_note)
+    {
+        bmp_fill(COLOR_EMPTY, 0, REC_NOTE_Y, 720, 20);
+        rec_frame_note = 0;
+    }
+
+    int *r = rec_frame_last;
+    if (rec_frame_shown && (r[0] != x || r[1] != y || r[2] != w || r[3] != h))
+        rec_frame_erase();
+    r[0] = x; r[1] = y; r[2] = w; r[3] = h;
+    bmp_draw_rect(COLOR_WHITE, x, y, w, h);
+    bmp_draw_rect(COLOR_BLACK, x + 1, y + 1, w - 2, h - 2);
+    rec_frame_shown = 1;
+}
+
+/* M50 on-screen panel (2026-11-30): the RAW settings you change while shooting, as a row of
+ * buttons over LiveView, so they don't need the ML menu.
+ *   M.Fn          open the panel (again: close it and open the full ML menu, as before)
+ *   left / right  pick a button
+ *   up, SET, dial change it (down / dial back: the other way)
+ *   INFO / MENU   close (or wait 10 s)
+ * Only while idle: nothing is drawn during a take (it would crash the camera), and REC still
+ * works with the panel open. Touch: not yet (its coordinates are unknown); touches are
+ * logged to the console so the next build can learn them. */
+static int panel_focus = 0, panel_sel = 2, panel_dirty = 0, panel_shown = 0, panel_t = 0;
+#define PANEL_N 6
+#define PANEL_Y 384
+#define PANEL_H 44
+#define PANEL_W 108              /* 6 setting cells of 108 px, then the ML menu button */
+#define PANEL_MENU_X (PANEL_N * PANEL_W)
+
+/* 2026-12-18 (trip build): only presets with many good takes. Out: 1080 LL4K and the 4K-readout
+ * modes (buffer full after 12 frames on 2026-12-18: slow memory copies at the start of a take),
+ * and the 10-bit movie-mode ones (need ~62 MB/s, the card's limit). Still in the Quick setup menu. */
+static const int panel_presets[] = { 2, 1, 3, 4, 10, 6, 7 };
+static const char *panel_preset_names[RAW_PRESET_COUNT] =
+    { "custom", "2.5K 5x", "1080 5x", "1080 14b", "2.8K 5x", "4K mode", "OpenGate", "60p", "FHD", "OG 3x3",
+      "3K 5x", "4K15 5x", "4K20 5x", "3.5K 5x", "1440p24", "1620p12", "T7", "T8", "1080 LL4K" };
+static const int panel_fps[] = { 10, 9, 8, 0, 4, 3, 1, 7, 5, 6, 11, 12, 13, 2 };   /* 12 .. 59.94, 72 80 96, Canon */
+static const char *panel_fps_names[] = { "23.98", "29.97", "Canon", "25", "24", "50", "59.94", "48", "20", "15", "12", "72", "80", "96" };
+static const int panel_gains[] = { 0, 12, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11 };
+static const int panel_formats[] = { OUTPUT_12BIT_LOSSLESS, OUTPUT_14BIT_LOSSLESS, OUTPUT_10BIT_UNCOMPRESSED,
+                                     OUTPUT_12BIT_UNCOMPRESSED, OUTPUT_14BIT_NATIVE };
+static const char *panel_format_names[] = { "14 raw", "12 raw", "10 raw", "14 LL", "12 LL", "auto LL" };
+static const char *panel_tl_names[] = { "OFF", "0.5 s", "1 s", "2 s", "3 s", "5 s", "10 s", "15 s", "30 s", "60 s" };
+
+static int m50_clip_info(char *buf, int n)
+{
+    int rx = raw_capture_info.binning_x + raw_capture_info.skipping_x;
+    int ry = raw_capture_info.binning_y + raw_capture_info.skipping_y;
+    char iso[24];
+    if (!sensor_gain)                 snprintf(iso, sizeof(iso), "Canon");
+    else if (sensor_gain <= 7)        snprintf(iso, sizeof(iso), "~%d (ML)", 100 << (sensor_gain - 1));
+    else if (sensor_gain == SG_AUTO)  snprintf(iso, sizeof(iso), "auto ~%d (ML)", 100 << sg_auto_level);
+    else if (sensor_gain == SG_PROBE) snprintf(iso, sizeof(iso), "Dual ISO probe");
+    else                              snprintf(iso, sizeof(iso), "Dual ISO %d", sensor_gain);
+    const char *fmt = OUTPUT_COMPRESSION ? (output_format == OUTPUT_14BIT_LOSSLESS ? "14-bit lossless" : "12-bit lossless")
+                                         : (BPP == 10 ? "10-bit" : BPP == 12 ? "12-bit" : "14-bit");
+    int p = COERCE(raw_preset, 0, RAW_PRESET_COUNT - 1);
+    int len = snprintf(buf, n, "preset %s%s%s%s; readout %dx%d; %dx%d %s; ISO %s",
+                       p ? panel_preset_names[p] : "custom", p ? " (" : "", p ? raw_preset_rating[p] : "", p ? ")" : "",
+                       rx, ry, res_x, res_y, fmt, iso);
+    return MIN(len, n - 1);
+}
+
+/* How long a take lasts with the current settings (M50, 2026-12-01). The card's speed depends on
+ * how much is written at once: 81 takes on this card (6 frames per write) gave about 34 MB/s at
+ * 3 MB writes, 50 at 6, 60 at 12, 82 at 21 MB. Lossless now writes up to 16 frames / 24 MB at a
+ * time; beyond 21 MB we assume no further gain. The buffer is what the last take got (51-59 MB
+ * in the logs, more when the encoder buffers are free). Returns a colour for the line. */
+static int card_speed_kbs(int write_bytes)
+{
+    static const int mb[] = { 3, 6, 9, 12, 15, 18, 21 };
+    static const int sp[] = { 34, 50, 57, 60, 62, 72, 82 };
+    int w = write_bytes / 1024;                     /* KB */
+    if (w <= mb[0] * 1024) return sp[0] * 1024;
+    for (int i = 1; i < (int) COUNT(mb); i++)
+        if (w <= mb[i] * 1024)
+            return (sp[i - 1] * 1024) + (sp[i] - sp[i - 1]) * (w - mb[i - 1] * 1024) / (mb[i] - mb[i - 1]);
+    return sp[COUNT(sp) - 1] * 1024;
+}
+
+static int panel_take_estimate(char *buf, int n)
+{
+    int fps = rec_fps_x1000();
+    int frame = (OUTPUT_COMPRESSION) ? frame_size_uncompressed / 100 * get_estimated_compression_ratio()
+                                     : max_frame_size;
+    if (fps <= 0 || frame <= 0) { snprintf(buf, n, " "); return COLOR_WHITE; }
+    if (raw_timelapse) { snprintf(buf, n, "timelapse: card is never the limit"); return COLOR_GREEN1; }
+    int need = frame / 1000 * fps / 1024;           /* KB/s */
+    int group = OUTPUT_COMPRESSION ? MIN(CRX_MAX_WRITE_GROUP * frame, CRX_MAX_WRITE_BYTES) : 16 * frame;
+    int card = card_speed_kbs(group) * 9 / 10;      /* 10% margin: card pauses */
+    /* slots hold up to 2 compressed frames each (shrink_slot + one reserved slot per full one),
+     * so the buffer in frames is min(memory / frame, 2 x slots). Photo lossless gets the encoder
+     * rings too: ~21-26 slots, ~100 MB (M30-2028 ran 16 s at 76 MB/s on 6-frame writes). */
+    int buffer = last_buffer_bytes ? last_buffer_bytes : (OUTPUT_COMPRESSION && !is_movie_mode() ? 100 : 51) * 1024 * 1024;
+    if (OUTPUT_COMPRESSION && last_buffer_slots && max_frame_size)
+        buffer = MIN(buffer, 2 * last_buffer_slots * frame);
+    int len = snprintf(buf, n, "%dx%d %d MB/s, card ~%d: ", res_x, res_y, (need + 512) / 1024, (card + 512) / 1024);
+    if (need <= card)
+    {
+        snprintf(buf + len, n - len, "continuous");
+        return COLOR_GREEN1;
+    }
+    int secs = buffer / 1024 / (need - card);
+    snprintf(buf + len, n - len, "about %d s", secs);
+    return secs >= 20 ? COLOR_YELLOW : COLOR_ORANGE;
+}
+
+static int panel_find(const int *list, int n, int v)
+{
+    for (int i = 0; i < n; i++) if (list[i] == v) return i;
+    return -1;
+}
+
+static int panel_step(const int *list, int n, int v, int d)
+{
+    int i = panel_find(list, n, v);
+    if (i < 0) return list[0];
+    return list[MOD(i + d, n)];
+}
+
+static void panel_label(int i, char *name, char *val, int n)
+{
+    switch (i)
+    {
+        case 0: snprintf(name, n, "%s", raw_preset > 0 && raw_preset < RAW_PRESET_COUNT ? raw_preset_rating[raw_preset] : "Preset");
+                snprintf(val, n, "%s", panel_preset_names[COERCE(raw_preset, 0, RAW_PRESET_COUNT - 1)]);
+                break;
+        case 1: snprintf(name, n, "FPS");
+                snprintf(val, n, "%s", is_movie_mode() ? "movie" : panel_fps_names[PHOTO_LV_FPS_IDX]);
+                break;
+        case 2: snprintf(name, n, "ISO");
+                if (!sensor_gain)                   snprintf(val, n, "Canon");
+                else if (sensor_gain <= 7)          snprintf(val, n, "%d", 100 << (sensor_gain - 1));
+                else if (sensor_gain == SG_PROBE)   snprintf(val, n, "probe");
+                else if (sensor_gain == SG_AUTO)    snprintf(val, n, "auto %d", 100 << sg_auto_level);
+                else { static const char *dn[3] = { "D100/800", "D100/1600", "D200/1600" };
+                       snprintf(val, n, "%s", dn[sensor_gain - SG_PROBE - 1]); }
+                break;
+        case 3: snprintf(name, n, "Format");
+                snprintf(val, n, "%s", panel_format_names[COERCE(output_format, 0, 5)]);
+                break;
+        case 4: snprintf(name, n, "Timelapse");
+                snprintf(val, n, "%s", panel_tl_names[COERCE(raw_timelapse, 0, 9)]);
+                break;
+        case 5: snprintf(name, n, "More");
+                snprintf(val, n, "%s", silent_on() > 0 ? "silent ON" : "tools");
+                break;
+    }
+}
+
+static void panel_change(int d)
+{
+    switch (panel_sel)
+    {
+        case 0:
+            raw_preset = panel_step(panel_presets, COUNT(panel_presets), raw_preset, d);
+            raw_preset_apply(raw_preset);
+            break;
+        case 1:
+            if (!is_movie_mode()) photo_lv_fps = panel_step(panel_fps, COUNT(panel_fps), photo_lv_fps, d);
+            break;
+        case 2:
+            sensor_gain = panel_step(panel_gains, COUNT(panel_gains), sensor_gain, d);
+            break;
+        case 3:
+            output_format = panel_step(panel_formats, COUNT(panel_formats), output_format, d);
+            raw_preset = 0;
+            refresh_raw_settings(1);
+            break;
+        case 4:
+            raw_timelapse = MOD(raw_timelapse + d, 10);
+            break;
+        case 5:
+            raw_frame_outline = !raw_frame_outline;
+            if (!raw_frame_outline) rec_frame_erase();
+            break;
+    }
+}
+
+/* Picker (2026-12-03): in LiveView only touch reaches ML, and stepping a setting one value per
+ * tap was slow. A tap on a panel button now shows every choice of that setting as a grid above
+ * the panel; one tap picks it. A tap outside the grid, the same button again, half-shutter or REC
+ * closes it (REC then needs a second press: nothing may be drawn or erased once a take starts).
+ * Button 6 ("More") holds the tools that were only in the menus. */
+static int picker_for = -1, picker_shown = 0;
+#define PK_COLS 4
+#define PK_W 170
+#define PK_H 50
+#define PK_X0 20
+#define PK_BOTTOM (PANEL_Y - 40)
+#define PK_TOP 108
+static const char *picker_titles[PANEL_N] = { "Preset", "FPS", "ISO", "Format", "Timelapse", "More" };
+
+static void iso_name(int v, char *val, int n)
+{
+    if (!v)                   snprintf(val, n, "Canon");
+    else if (v <= 7)          snprintf(val, n, "%d", 100 << (v - 1));
+    else if (v == SG_PROBE)   snprintf(val, n, "probe");
+    else if (v == SG_AUTO)    snprintf(val, n, "ML auto");
+    else { static const char *dn[3] = { "D100/800", "D100/1600", "D200/1600" };
+           snprintf(val, n, "%s", dn[COERCE(v - SG_PROBE - 1, 0, 2)]); }
+}
+
+static int picker_count(int c)
+{
+    switch (c)
+    {
+        case 0: return COUNT(panel_presets);
+        case 1: return is_movie_mode() ? 0 : COUNT(panel_fps);
+        case 2: return COUNT(panel_gains);
+        case 3: return COUNT(panel_formats);
+        case 4: return 10;
+        case 5: return 4;
+    }
+    return 0;
+}
+
+static int picker_y0(int c)
+{
+    return PK_BOTTOM - (picker_count(c) + PK_COLS - 1) / PK_COLS * PK_H;
+}
+
+/* option k of setting c: small top line (may be empty) and value; returns 1 if it is the current one */
+static int picker_label(int c, int k, char *top, char *val, int n)
+{
+    top[0] = 0;
+    switch (c)
+    {
+        case 0: { int p = panel_presets[k];
+                  snprintf(top, n, "%s", raw_preset_rating[p]); snprintf(val, n, "%s", panel_preset_names[p]);
+                  return raw_preset == p; }
+        case 1: snprintf(val, n, "%s", panel_fps_names[panel_fps[k]]); return photo_lv_fps == panel_fps[k];
+        case 2: iso_name(panel_gains[k], val, n); return sensor_gain == panel_gains[k];
+        case 3: snprintf(val, n, "%s", panel_format_names[panel_formats[k]]); return output_format == panel_formats[k];
+        case 4: snprintf(val, n, "%s", panel_tl_names[k]); return raw_timelapse == k;
+        case 5:
+            switch (k)
+            {
+                case 0: snprintf(top, n, "Frame outline"); snprintf(val, n, "%s", raw_frame_outline ? "ON" : "OFF");
+                        return raw_frame_outline;
+                case 1: { int v = silent_on(); snprintf(top, n, "Silent photo");
+                          snprintf(val, n, "%s", v < 0 ? "no module" : v ? "ON" : "OFF"); return v > 0; }
+                case 2: snprintf(top, n, "Card write");
+                        snprintf(val, n, "%s", crx_min_write == 1 ? "8 MB" : crx_min_write == 2 ? "16 MB" : "1 frame"); return 0;
+                case 3: snprintf(top, n, "everything"); snprintf(val, n, "ML menu"); return 0;
+            }
+    }
+    return 0;
+}
+
+/* returns 1 to keep the grid open (the More toggles), 0 to close it */
+static int picker_apply(int c, int k)
+{
+    switch (c)
+    {
+        case 0: raw_preset = panel_presets[k]; raw_preset_apply(raw_preset); return 0;
+        case 1: photo_lv_fps = panel_fps[k]; return 0;
+        case 2: sensor_gain = panel_gains[k]; return 0;
+        case 3: output_format = panel_formats[k]; raw_preset = 0; refresh_raw_settings(1); return 0;
+        case 4: raw_timelapse = k; return 0;
+        case 5:
+            switch (k)
+            {
+                case 0: raw_frame_outline = !raw_frame_outline; if (!raw_frame_outline) rec_frame_erase(); return 1;
+                case 1: test_silent(0, 1); return 1;
+                case 2: crx_min_write = MOD(crx_min_write + 1, 3); return 1;
+                case 3: panel_focus = 0; gui_open_menu(); return 0;
+            }
+    }
+    return 0;
+}
+
+static int picker_hit(int x, int y)
+{
+    int c = picker_for, y0 = picker_y0(c);
+    if (y < y0 || y >= PK_BOTTOM || x < PK_X0 || x >= PK_X0 + PK_COLS * PK_W) return -1;
+    int k = (y - y0) / PK_H * PK_COLS + (x - PK_X0) / PK_W;
+    return k < picker_count(c) ? k : -1;
+}
+
+static void picker_erase()
+{
+    if (!picker_shown) return;
+    bmp_fill(COLOR_EMPTY, 0, PK_TOP, 720, PK_BOTTOM - PK_TOP + 4);
+    picker_shown = 0;
+}
+
+static void picker_draw()
+{
+    int c = picker_for, n = picker_count(c);
+    if (c < 0 || n <= 0) { picker_erase(); return; }
+    char top[24], val[24];
+    int y0 = picker_y0(c);
+    bmp_fill(COLOR_EMPTY, 0, PK_TOP, 720, PK_BOTTOM - PK_TOP + 4);
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, y0 - 28, " %s: tap one ", picker_titles[c]);
+    for (int k = 0; k < n; k++)
+    {
+        int x = PK_X0 + (k % PK_COLS) * PK_W, y = y0 + (k / PK_COLS) * PK_H;
+        int cur = picker_label(c, k, top, val, sizeof(val));
+        int bg = cur ? COLOR_YELLOW : COLOR_BLACK, fg = cur ? COLOR_BLACK : COLOR_WHITE;
+        int tc = cur ? COLOR_BLACK : COLOR_GRAY(70);
+        if (c == 0 && !cur)
+        {
+            char r = top[0];      /* B(EST) G(OOD) M(AX) S(OFT) T(EST), as on the panel */
+            tc = r == 'B' ? COLOR_GREEN1 : r == 'G' ? COLOR_CYAN : r == 'M' ? COLOR_YELLOW : r == 'S' ? COLOR_ORANGE : COLOR_RED;
+        }
+        bmp_fill(bg, x + 3, y + 3, PK_W - 6, PK_H - 6);
+        bmp_draw_rect(COLOR_GRAY(50), x + 3, y + 3, PK_W - 6, PK_H - 6);
+        if (top[0])
+        {
+            bmp_printf(FONT(FONT_SMALL, tc, bg) | FONT_ALIGN_CENTER, x + PK_W / 2, y + 6, "%s", top);
+            bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + PK_W / 2, y + 21, "%s", val);
+        }
+        else
+            bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + PK_W / 2, y + 14, "%s", val);
+    }
+    picker_shown = 1;
+}
+
+/* the panel is also wanted with silent photos on (they turn RAW video off), so it can turn them off */
+static int panel_raw_ok()
+{
+    return raw_video_enabled || silent_on() > 0;
+}
+
+static int panel_wanted()
+{
+    return raw_panel && panel_raw_ok() && lv && RAW_IS_IDLE && RAW_LV_MODE_OK && display_is_on()
+           && !gui_menu_shown() && (panel_focus || raw_panel == 2);
+}
+
+static void panel_draw()
+{
+    char name[24], val[24];
+    for (int i = 0; i < PANEL_N; i++)
+    {
+        int x = i * PANEL_W;
+        int sel = panel_focus && i == panel_sel;
+        int bg = sel ? COLOR_YELLOW : COLOR_BLACK;
+        int fg = sel ? COLOR_BLACK : COLOR_WHITE;
+        panel_label(i, name, val, sizeof(name));
+        bmp_fill(bg, x + 2, PANEL_Y, PANEL_W - 4, PANEL_H);
+        int nc = sel ? COLOR_BLACK : COLOR_GRAY(60);
+        if (i == 0 && !sel && raw_preset > 0 && raw_preset < RAW_PRESET_COUNT)
+        {
+            char r = raw_preset_rating[raw_preset][0];      /* B(EST) G(OOD) M(AX) S(OFT) T(EST) */
+            nc = r == 'B' ? COLOR_GREEN1 : r == 'G' ? COLOR_CYAN : r == 'M' ? COLOR_YELLOW
+               : r == 'S' ? COLOR_ORANGE : COLOR_RED;
+        }
+        bmp_printf(FONT(FONT_SMALL, nc, bg) | FONT_ALIGN_CENTER, x + PANEL_W / 2, PANEL_Y + 3, "%s", name);
+        bmp_printf(FONT(FONT_MED, fg, bg) | FONT_ALIGN_CENTER, x + PANEL_W / 2, PANEL_Y + 18, "%s", val);
+    }
+    /* tap: the full ML menu (2026-11-30: keys may not reach the panel, touch does) */
+    bmp_fill(COLOR_GRAY(40), PANEL_MENU_X + 2, PANEL_Y, 720 - PANEL_MENU_X - 4, PANEL_H);
+    bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_GRAY(40)) | FONT_ALIGN_CENTER,
+               (PANEL_MENU_X + 720) / 2, PANEL_Y + 3, "ML");
+    bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_GRAY(40)) | FONT_ALIGN_CENTER,
+               (PANEL_MENU_X + 720) / 2, PANEL_Y + 18, "menu");
+    /* line above: how long a take lasts with these settings; the hint above that while picking */
+    char est[64];
+    int ec = panel_take_estimate(est, sizeof(est));
+    bmp_fill(COLOR_EMPTY, 0, PANEL_Y - 36, 720, 34);
+    bmp_printf(FONT(FONT_SMALL, ec, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, PANEL_Y - 18, "%s", est);
+    if (panel_focus)
+        bmp_printf(FONT(FONT_SMALL, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, PANEL_Y - 36,
+                   picker_for >= 0 ? "tap a choice   tap outside: close" : "tap a button: all its choices   ML menu: everything");
+    if (picker_for >= 0) picker_draw(); else picker_erase();
+    panel_shown = 1;
+}
+
+static void panel_erase()
+{
+    picker_for = -1;
+    picker_erase();
+    if (!panel_shown) return;
+    bmp_fill(COLOR_EMPTY, 0, PANEL_Y - 36, 720, PANEL_H + 36);
+    panel_shown = 0;
+}
+
+/* Touch coordinates (2026-11-30, ROM0): eventproc DebugTch_RegNotifyTouch registers a printer
+ * "test (X:%d,Y:%d) Touch:%d, ID:%d" through RegisterReceiveTouchEventCallback (0xe0144810),
+ * which for the M50's panel (type 2, FUN_e012d16c) stores ONE callback: at *(0x8f8c) + 0x18,
+ * or 0x8f8c + 4 before the driver object exists. So Canon's GUI has that slot. We wrap it: our
+ * trampoline notes r0..r3 (x, y, touch, id per that string) in a ring and jumps on to Canon's
+ * callback with every register and the stack untouched. Nothing else is done in the callback
+ * (it may run in the touch driver's own task). The panel uses the noted x / y only when they
+ * look like 720x480 screen coordinates; everything is logged for checking. */
+#define TOUCH_DRV_PTR 0x8f8c
+static volatile uint32_t touch_orig = 0;
+static volatile uint32_t *touch_slot = 0;
+static volatile struct { uint32_t r0, r1, r2, r3, ms; } touch_ring[8];
+static volatile uint32_t touch_n = 0;
+
+static void __attribute__((used)) touch_note(uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
+{
+    uint32_t n = touch_n & 7;
+    touch_ring[n].r0 = r0; touch_ring[n].r1 = r1; touch_ring[n].r2 = r2; touch_ring[n].r3 = r3;
+    touch_ring[n].ms = get_ms_clock();
+    touch_n++;
+}
+
+static void __attribute__((naked)) touch_tramp(void)
+{
+    asm volatile(
+        "push {r0-r5, ip, lr}\n"       /* 8 registers: keeps the stack 8-byte aligned */
+        "ldr ip, =touch_note\n"
+        "blx ip\n"
+        "pop {r0-r5, ip, lr}\n"
+        "ldr ip, =touch_orig\n"
+        "ldr ip, [ip]\n"
+        "bx ip\n"
+        ".ltorg\n");
+}
+
+static int touch_hook_try()
+{
+    uint32_t drv = *(volatile uint32_t *) TOUCH_DRV_PTR;
+    volatile uint32_t *slot = (drv >= 0x1000 && drv < 0x40000000 && !(drv & 3))
+                              ? (volatile uint32_t *) (drv + 0x18) : (volatile uint32_t *) (TOUCH_DRV_PTR + 4);
+    uint32_t cur = *slot;
+    if (cur == (uint32_t) &touch_tramp) return 1;               /* still ours */
+    /* Canon's callback: thumb code in ROM */
+    if (!(cur >= 0xe0000000 && cur < 0xe2000000 && (cur & 1))) return 0;
+    touch_orig = cur;
+    touch_slot = slot;
+    *slot = (uint32_t) &touch_tramp;
+    printf("Touch: callback %x at %x wrapped\n", cur, (uint32_t) slot);
+    return 1;
+}
+
+/* latest noted touch within max_ms, as screen x/y; 0 if none or not screen-like */
+static int touch_xy(int max_ms, int *x, int *y)
+{
+    if (!touch_n) return 0;
+    uint32_t n = (touch_n - 1) & 7;
+    if (get_ms_clock() - (int) touch_ring[n].ms > max_ms) return 0;
+    uint32_t a = touch_ring[n].r0, b = touch_ring[n].r1;
+    if (a >= 720 || b >= 480) return 0;
+    *x = a; *y = b;
+    return 1;
+}
+
+/* touch learning: the M50 sends 0x7f (down), 0x81 (move), 0x80 (up); where are x/y? */
+static void __attribute__((unused)) panel_log_touch(struct event *e)
+{
+    static int moves = 0;
+    if (e->param == 0x81 && ++moves > 12) return;
+    if (e->param == 0x7f) moves = 0;
+    if (touch_n)
+    {
+        uint32_t n = (touch_n - 1) & 7;
+        printf("touchcb #%d: %d %d %d %d (%d ms ago)\n", touch_n, touch_ring[n].r0, touch_ring[n].r1,
+               touch_ring[n].r2, touch_ring[n].r3, get_ms_clock() - (int) touch_ring[n].ms);
+    }
+    uint32_t o = (uint32_t) e->obj;
+    if (o >= 0x1000 && o < 0x40000000 && !(o & 3))
+    {
+        volatile uint32_t *w = (volatile uint32_t *) o;
+        printf("touch 0x%x arg %x obj %x: %x %x %x %x %x %x %x %x\n", e->param, e->arg, o,
+               w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+    }
+    else
+        printf("touch 0x%x arg %x obj %x\n", e->param, e->arg, o);
+}
+
+/* M50 raw GUI event codes (platform/M50.110/gui.h; modules can't include it) */
+#define K50_MFN 0x1a
+#define K50_INFO 0x08
+#define K50_MENU 0x06
+#define K50_SET 0x04
+#define K50_UNSET 0x05
+#define K50_RIGHT 0x2d
+#define K50_UNRIGHT 0x2e
+#define K50_LEFT 0x2f
+#define K50_UNLEFT 0x30
+#define K50_UP 0x31
+#define K50_UNUP 0x32
+#define K50_DOWN 0x33
+#define K50_UNDOWN 0x34
+#define K50_WHEEL_L 0x02
+#define K50_WHEEL_R 0x03
+#define K50_REC 0x20
+
+/* 1 = pass on, 0 = swallowed */
+static int panel_key(struct event *e)
+{
+    if (IS_FAKE(e) || !is_camera("M50", "*")) return 1;
+    int p = e->param;
+    if (p == 0x7f || p == 0x80 || p == 0x81)
+    {
+        /* a tap on the panel row (only if the coordinates look real) opens that button's grid of
+         * choices; a tap in the grid picks one. Canon doesn't get these taps, nor any tap while a
+         * grid is open (closing it shouldn't also move the AF point). */
+        int x, y;
+        if (panel_shown && RAW_IS_IDLE && touch_xy(300, &x, &y))
+        {
+            int in_panel = y >= PANEL_Y - 4 && y < PANEL_Y + PANEL_H + 8;
+            int in_grid = picker_for >= 0 && picker_hit(x, y) >= 0;
+            if (in_panel || picker_for >= 0)
+            {
+                if (p != 0x80) return 0;
+                panel_t = get_ms_clock(); panel_dirty = 1;
+                if (in_grid)
+                {
+                    if (!picker_apply(picker_for, picker_hit(x, y))) picker_for = -1;
+                }
+                else if (!in_panel) picker_for = -1;
+                else if (x >= PANEL_MENU_X)
+                {
+                    picker_for = -1; panel_focus = 0;
+                    gui_open_menu();
+                }
+                else
+                {
+                    int i = COERCE(x / PANEL_W, 0, PANEL_N - 1);
+                    panel_sel = i; panel_focus = 1;
+                    picker_for = (picker_for == i || picker_count(i) <= 0) ? -1 : i;
+                }
+                return 0;
+            }
+            /* a tap elsewhere closes the panel (M.Fn mode); Canon still gets the tap */
+            if (p == 0x80 && panel_focus)
+            {
+                panel_focus = 0; panel_dirty = 1;
+            }
+        }
+        return 1;
+    }
+    /* grid open: REC closes it and does nothing else (press again to record: no drawing or
+     * erasing is allowed once a take runs); half-shutter closes it and goes on to Canon */
+    if (picker_for >= 0 && !RAW_IS_IDLE) picker_for = -1;     /* never block REC-to-stop */
+    if (picker_for >= 0 && (p == K50_REC || p == 0x61))
+    {
+        picker_for = -1; panel_dirty = 1;
+        return 0;
+    }
+    if (picker_for >= 0 && p == 0x5b) { picker_for = -1; panel_dirty = 1; }
+    if (!raw_panel || !panel_raw_ok() || !lv || !RAW_IS_IDLE || !RAW_LV_MODE_OK || gui_menu_shown())
+    {
+        panel_focus = 0;
+        return 1;
+    }
+    if (!panel_focus)
+    {
+        if (p == K50_MFN)    /* M.Fn on M50 */
+        {
+            if (panel_shown) gui_open_menu();   /* "always shown": M.Fn is the ML menu again */
+            else { panel_focus = 1; panel_t = get_ms_clock(); panel_dirty = 1; }
+            return 0;
+        }
+        return 1;
+    }
+    panel_t = get_ms_clock();
+    if (p != 0x79) printf("Panel: key 0x%x\n", p);
+    switch (p)
+    {
+        case K50_MFN:        /* second M.Fn: the full ML menu, as before */
+            panel_focus = 0; panel_dirty = 1;
+            gui_open_menu();
+            return 0;
+        case K50_INFO: case K50_MENU:
+            panel_focus = 0; panel_dirty = 1;
+            return 0;
+        case K50_LEFT:  panel_sel = MOD(panel_sel - 1, PANEL_N); panel_dirty = 1; return 0;
+        case K50_RIGHT: panel_sel = MOD(panel_sel + 1, PANEL_N); panel_dirty = 1; return 0;
+        case K50_UP: case K50_SET: case K50_WHEEL_R:
+            panel_change(1); panel_dirty = 1; return 0;
+        case K50_DOWN: case K50_WHEEL_L:
+            panel_change(-1); panel_dirty = 1; return 0;
+        case K50_UNLEFT: case K50_UNRIGHT: case K50_UNUP: case K50_UNDOWN:
+        case K50_UNSET:
+            return 0;
+        case K50_REC: case 0x61:
+            panel_focus = 0;    /* the take starts: the banner task erases nothing mid-take */
+            return 1;
+        case 0x5b: case 0x5c: case 0x5f: case 0x60: case 0x79:   /* half-shutter, periodic */
+            return 1;
+    }
+    /* 2026-11-30 on camera: with the panel open, the buttons still did Canon things. Modal now:
+     * any other key is swallowed while the panel has focus, and logged (idle, so no card write
+     * mid-take), to learn which codes the buttons really send in LiveView. */
+    printf("Panel: key 0x%x swallowed\n", p);
+    return 0;
+}
+
+static void raw_banner_task()
+{
+    int shown = 0;
+    TASK_LOOP
+    {
+        /* wake every 50 ms for the panel (keys feel instant), full work every 500 ms */
+        for (int w = 0; w < 10 && !panel_dirty; w++) msleep(50);
+        if (!is_camera("M50", "*")) break;
+        if ((panel_focus || picker_for >= 0) && get_ms_clock() - panel_t > 15000) { panel_focus = 0; picker_for = -1; panel_dirty = 1; }
+        {
+            /* wrap Canon's touch callback (again if Canon re-registered its own), every ~2 s */
+            static int t_last = 0;
+            if (raw_panel && get_ms_clock() - t_last > 2000) { t_last = get_ms_clock(); touch_hook_try(); }
+            /* panel OFF: give Canon its own callback back */
+            if (!raw_panel && touch_slot && *touch_slot == (uint32_t) &touch_tramp && touch_orig)
+            {
+                *touch_slot = touch_orig;
+                printf("Touch: callback %x restored\n", touch_orig);
+            }
+        }
+        if (panel_dirty && RAW_IS_IDLE)
+        {
+            panel_dirty = 0;
+            if (panel_wanted()) panel_draw(); else panel_erase();
+        }
+
+        /* 2026-11-29: drawing while a take runs reboots the camera. Lossless: ASSERT
+         * ImageController.c:905 in INT130h, every take after 15-19 frames = the first HUD
+         * redraw (each ML redraw fires Canon's Ximr compositor). Uncompressed 10-bit too
+         * (M29-1419, 2 frames, no crash log). So while a take starts, runs or stops, ML draws
+         * nothing at all: the banner stays frozen. */
+        if (!RAW_IS_IDLE)
+        {
+            shown = 0;
+            continue;
+        }
+
+        /* readout log for the high-fps hunt: Canon's VD table (ROM 0xe19f1ec4) has much shorter
+         * frames for seq 6 rate 10/11 (0x1a5/0x1f9: HFR 120/100?), seq 2 (0x159), seq 19 (0x54).
+         * Log every change of readout / timers in any mode (console only, nothing drawn). */
+        if (lv)
+        {
+            static uint32_t last_sig = 0;
+            uint32_t sm = *(volatile uint32_t *) (0xef24 + 8);
+            uint32_t seq = *(volatile uint32_t *) M50_VD_SEQ_MODE;
+            uint32_t rate = *(volatile uint16_t *) M50_VD_SEQ_RATE;
+            uint32_t ta = *(volatile uint32_t *) M50_FPS_TIMER_A;
+            uint32_t tb = *(volatile uint32_t *) M50_FPS_TIMER_B;
+            uint32_t tg_seq = *(volatile uint32_t *) (0x123c8 + 0x60);
+            uint32_t tg_rate = *(volatile uint32_t *) (0x123c8 + 0x64);
+            /* Canon flickers timer B by 1 (0x26e / 0x26f): ignore its low bit */
+            uint32_t sig = (sm << 24) ^ (seq << 16) ^ (rate << 12) ^ (ta << 8) ^ (tb >> 1) ^ (tg_seq << 20) ^ (tg_rate << 4);
+            if (sig != last_sig)
+            {
+                last_sig = sig;
+                int fps = (ta && tb) ? (int)(27000000000LL / ((int64_t)(ta + 1) * (tb + 1))) : 0;
+                printf("Readout: movie=%d SensorMode %d seq %d rate %d (TG %d/%d) timer A %x B %x -> %d.%03d fps, raw %dx%d, zoom x%d\n",
+                       is_movie_mode(), sm, seq, rate, tg_seq, tg_rate, ta, tb, fps / 1000, fps % 1000,
+                       raw_info.width, raw_info.height, lv_dispsize);
+            }
+        }
+        (void) raw_rec_hud_draw;
+        int want = raw_banner && raw_video_enabled && lv && RAW_IS_IDLE && RAW_LV_MODE_OK && display_is_on()
+                   && !gui_menu_shown() && raw_info.width && res_x && !get_halfshutter_pressed();
+        if (want)
+        {
+            if (raw_banner_expo) exposure_measure(); else expo_valid = 0;
+            raw_banner_draw();
+            if (picker_for < 0) rec_frame_draw();
+            shown = 1;
+        }
+        else if (shown)
+        {
+            if (!gui_menu_shown())
+            {
+                bmp_fill(COLOR_EMPTY, 0, BANNER_Y, 720, BANNER_H);
+                rec_frame_erase();
+            }
+            shown = 0;
+        }
+        /* ML auto ISO needs the exposure numbers even with the banner (or its assistant) off */
+        if ((!want || !raw_banner_expo) && sensor_gain == SG_AUTO && raw_video_enabled && lv && RAW_IS_IDLE
+            && RAW_LV_MODE_OK && raw_info.width && res_x)
+            exposure_measure();
+        if (RAW_IS_IDLE)
+        {
+            if (panel_wanted()) panel_draw();
+            else if (panel_shown && !gui_menu_shown()) panel_erase();
+        }
+    }
+}
+
 static unsigned int raw_rec_init()
 {
     /* photo_lv_24p() itself only matches the M50 photo-LV timer state */
@@ -5128,6 +7602,8 @@ static unsigned int raw_rec_init()
     }
 
     menu_add("Movie", raw_video_menu, COUNT(raw_video_menu));
+    menu_add("M50 Tests", test_menu, COUNT(test_menu));
+    task_create("test_ui", 0x1e, 0x800, test_ui_task, 0);
 
     /* hack: force proper alignment in menu */
     raw_video_menu->children->parent_menu->split_pos = 15;
@@ -5164,6 +7640,8 @@ static unsigned int raw_rec_init()
         write_queue_sem = create_named_semaphore("queue_sem", SEM_CREATE_UNLOCKED);
 
     ASSERT(((uint32_t)task_create("compress_task", 0x0F, 0x1000, compress_task, (void*)0) & 1) == 0);
+    task_create("raw_banner", 0x1e, 0x1000, raw_banner_task, (void*)0);
+    task_create("sensor_gain", 0x1e, 0x1000, sensor_gain_task, (void*)0);
 
     return 0;
 }
@@ -5204,11 +7682,22 @@ MODULE_CONFIGS_START()
     MODULE_CONFIG(photo_lv_fps)
     MODULE_CONFIG(photo_lv_vdfix)
     MODULE_CONFIG(photo_lv_shutter)
+    MODULE_CONFIG(movie4k_fps)
     MODULE_CONFIG(photo_lv_expcode)
     MODULE_CONFIG(allow_photo_lv)
     MODULE_CONFIG(small_hacks)
     MODULE_CONFIG(warm_up)
     MODULE_CONFIG(sync_beep)
     MODULE_CONFIG(output_format)
+    MODULE_CONFIG(lossless_movie)
+    MODULE_CONFIG(test_ui)
+    MODULE_CONFIG(test_k4_size)
+    MODULE_CONFIG(crx_min_write)
+    MODULE_CONFIG(raw_preset)
+    MODULE_CONFIG(raw_banner)
+    MODULE_CONFIG(raw_banner_expo)
+    MODULE_CONFIG(raw_timelapse)
+    MODULE_CONFIG(raw_frame_outline)
+    MODULE_CONFIG(raw_panel)
     MODULE_CONFIG(h264_proxy_menu)
 MODULE_CONFIGS_END()

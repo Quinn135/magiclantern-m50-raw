@@ -11,6 +11,11 @@
 // Cam has MMU (by itself, does nothing, see CONFIG_MMU_REMAP)
 #define CONFIG_MMU
 
+// 2 ROM pages remappable at once (src/patch_mmu.c): ML sensor gain (gain table, 0xe0b3xxxx) and
+// rawdump's readout hook (0xe008xxxx) in the same boot. Boot headroom: contrib/m50/memcheck.sh
+// (3 pages = boot hang, 2026-11-29; 1 page = the build before 2026-11-30 night).
+#define ML_MMU_REMAP_PAGES 2
+
 /** Digic 8 does not have bitmap font in ROM, try to load it from card **/
 #define CONFIG_NO_BFNT
 

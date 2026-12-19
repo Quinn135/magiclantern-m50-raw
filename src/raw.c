@@ -1097,6 +1097,9 @@ int raw_update_params_work()
         // optical black is 88 px on the left, 34 px on top -> active 2008x1130
         skip_top    = 34;
         skip_left   = 88;
+        /* x5 band (4288 wide): the picture starts at column 264, not 88 (2026-12-01 test T2,
+         * M01-1607: a 4088-wide crop at x 200 had 64 black columns on the left). Usable 4024. */
+        if (width == 4288) skip_left = 264;
         #endif
 
         #if defined(CONFIG_70D)
@@ -1237,7 +1240,20 @@ int raw_update_params_work()
     /* photo mode and crop/zoom modes use 1:1 readout */
     /* LiveView uses 3x3 column binning / line skipping on most models */
     /* and 3x5 in 720p */
-    if (!lv || zoom || video_mode_crop)
+#ifdef CONFIG_M50
+    /* PROP_LV_AFFRAME is not reported here; MLV RAWC would say 0x0 */
+    if (!raw_capture_info.sensor_res_x || !raw_capture_info.sensor_res_y)
+    {
+        raw_capture_info.sensor_res_x = 6000;
+        raw_capture_info.sensor_res_y = 4000;
+    }
+    /* M50 movie 4K (SensorMode 12, 4368x2202) and photo x5 are 1:1 readouts; binned modes are
+     * at most 2096 wide (rawdump og3_1 / SMODE runs) */
+    int m50_one_to_one = (width > 3000);
+#else
+    const int m50_one_to_one = 0;
+#endif
+    if (!lv || zoom || video_mode_crop || m50_one_to_one)
     {
         raw_capture_info.binning_x  = raw_capture_info.binning_y  = 1;
         raw_capture_info.skipping_x = raw_capture_info.skipping_y = 0;
@@ -1607,6 +1623,13 @@ raw_set_geometry(int width, int height, int skip_left, int skip_right, int skip_
             preview_skip_top += (raw_info.jpeg.height - vram_hd.height / zoom_corr) / 2 - delta_y;
             preview_width = vram_hd.width / zoom_corr;
             preview_height = vram_hd.height / zoom_corr;
+            #ifdef CONFIG_M50
+            /* M50 5x: the view is 1203x802 raw px (1.67 per view px), not 1:1 */
+            preview_width = 1203;
+            preview_height = 802;
+            preview_skip_left = skip_left + (raw_info.jpeg.width - preview_width) / 2 - delta_x;
+            preview_skip_top = skip_top + (raw_info.jpeg.height - preview_height) / 2 - delta_y;
+            #endif
         }
     }
 #endif
@@ -1908,8 +1931,12 @@ static int black_level_check_left(int ref_mean, int ref_stdev_x100, int y1, int 
         int ya = ( i ) * (y2 - y1) / N + y1;
         int yb = (i+1) * (y2 - y1) / N + y1;
 
-        /* make sure ya % 4 == y1 % 4 (important for dual iso, to check the same exposure) */
-        ya = (ya & ~3) + (y1 & 3);
+        /* make sure ya % 16 == y1 % 16: the same rows as the reference (dy = 16). ML had % 4
+         * (enough for dual iso), but the M50's left black bar is ~4x noisier on some row phases
+         * mod 16 (1, 9, 10, 12, 13 in SNAP1.DNG): segment 4 landed on those and failed with
+         * "stdev too large", i.e. "Raw detect error" and empty takes (2026-11-30/12-01 logs). */
+        ya = ya - ((ya - y1) & 15);
+        if (ya < y1) ya += 16;
 
         int local_mean = 0;
         int local_stdev_x100 = 0;
@@ -2263,6 +2290,35 @@ int raw_lv_settings_still_valid()
 #define QG ((int)(q->g_lo | (q->g_hi << 2)))
 #define QH ((int)(q->h))
 
+/* Fill a YUV422 (UYVY) span with black. memset(0) is only black on cameras
+ * with signed chroma; on DIGIC 6/7/8/X chroma is unsigned and 0 shows green. */
+static void FAST yuv422_fill_black(void* dst, int bytes)
+{
+    uint32_t* p = dst;
+    const uint32_t black = (UYVY_PACK(0, 0, 0, 0));
+    for (int i = 0; i < bytes / 4; i++)
+    {
+        p[i] = black;
+    }
+}
+
+/* Read one pixel from a packed raw buffer of any bit depth (10/12/14...).
+ * Same packing as struct raw_pixblock: an MSB-first bit stream stored in
+ * little-endian 16-bit words. Used for 10/12-bit MLV playback. */
+static inline int raw_get_pixel_nbit(const void* raw_buffer, int pitch, int bpp, int x, int y)
+{
+    const uint16_t* row = (const uint16_t*)((const uint8_t*)raw_buffer + y * pitch);
+    uint32_t bit = (uint32_t)x * bpp;
+    uint32_t w = bit >> 4;
+    uint32_t s = bit & 15;
+    uint32_t data = (uint32_t)row[w] << 16;
+    if (s + bpp > 16)
+    {
+        data |= row[w + 1];
+    }
+    return (data >> (32 - bpp - s)) & ((1u << bpp) - 1);
+}
+
 static void FAST raw_preview_color_work(void* raw_buffer, void* lv_buffer, int y1, int y2)
 {
     dbg_printf("Raw color preview...\n");
@@ -2325,13 +2381,13 @@ static void FAST raw_preview_color_work(void* raw_buffer, void* lv_buffer, int y
         if (yr <= preview_rect_y || yr >= preview_rect_y + preview_rect_h)
         {
             /* out of range, just fill with black */
-            memset(&lv32[LV(0,y)/4], 0, vram_lv.pitch);
+            yuv422_fill_black(&lv32[LV(0,y)/4], vram_lv.pitch);
             continue;
         }
 
         /* fill left/right borders with black */
-        memset(&lv32[LV(0,y)/4],  0, LV(x1,y) - LV(0,y)/4*4);
-        memset(&lv32[LV(x2,y)/4], 0, LV(0,1) - LV(x2,0)/4*4);
+        yuv422_fill_black(&lv32[LV(0,y)/4], LV(x1,y) - LV(0,y)/4*4);
+        yuv422_fill_black(&lv32[LV(x2,y)/4], LV(0,1) - LV(x2,0)/4*4);
 
         struct raw_pixblock * row = (void*)raw + yr * raw_info.pitch;
 
@@ -2432,6 +2488,9 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
     for (int x = x1; x < x2; x++)
         lv2rx[x] = LV2RAW_X(x) & ~1;
 
+    /* neutral chroma for two UYVY pixel pairs (0 on old cams, 0x80 on DIGIC 6+) */
+    const uint64_t gray_chroma = ((uint64_t)(UYVY_PACK(0, 0, 0, 0)) << 32) | (UYVY_PACK(0, 0, 0, 0));
+
     for (int y = y1; y < y2; y++)
     {
         int yr = LV2RAW_Y(y) | 1;
@@ -2439,13 +2498,13 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
         if (yr <= preview_rect_y || yr >= preview_rect_y + preview_rect_h)
         {
             /* out of range, just fill with black */
-            memset(&lv64[LV(0,y)/8], 0, vram_lv.pitch);
+            yuv422_fill_black(&lv64[LV(0,y)/8], vram_lv.pitch);
             continue;
         }
 
         /* fill left/right borders with black */
-        memset(&lv64[LV(0,y)/8],  0, LV(x1,y) - LV(0,y)/8*8);
-        memset(&lv64[LV(x2,y)/8], 0, LV(0,1) - LV(x2,0)/8*8);
+        yuv422_fill_black(&lv64[LV(0,y)/8], LV(x1,y) - LV(0,y)/8*8);
+        yuv422_fill_black(&lv64[LV(x2,y)/8], LV(0,1) - LV(x2,0)/8*8);
 
         struct raw_pixblock * row = (void*)raw + yr * raw_info.pitch;
 
@@ -2457,7 +2516,7 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
             struct raw_pixblock * p = row + (xr/8);
             int c = p->a;
             uint64_t Y = gamma[COERCE(c - black, 0, white-black) >> div];
-            Y = (Y << 8) | (Y << 24) | (Y << 40) | (Y << 56);
+            Y = (Y << 8) | (Y << 24) | (Y << 40) | (Y << 56) | gray_chroma;
             int idx = LV(x,y)/8;
             lv64[idx] = Y;
             lv64[idx + vram_lv.pitch/8] = Y;
@@ -2466,9 +2525,82 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
     free(lv2rx);
 }
 
+/* Color preview for 10/12-bit (or any non-14-bit) packed raw, e.g. MLV playback
+ * of 10/12-bit clips without raw_twk. Same output as raw_preview_color_work,
+ * but reads pixels with a generic bit unpacker (slower). */
+static void FAST raw_preview_nbit_work(void* raw_buffer, void* lv_buffer, int y1, int y2)
+{
+    uint32_t* lv32 = CACHEABLE(lv_buffer);
+    const void* raw = CACHEABLE(raw_buffer);
+    if (!lv32 || !raw) return;
+
+    const int bpp = raw_info.bits_per_pixel;
+    const int pitch = raw_info.pitch;
+
+    int black = raw_info.black_level;
+    int white = raw_info.white_level;
+    if (white <= black) return;
+    int div = 0;
+    while (((white-black) >> div) >= 1024)
+    {
+        div++;
+    }
+
+    uint8_t gamma_rb[1024];
+    uint8_t gamma_g[1024];
+    for (int i = 0; i < 1024; i++)
+    {
+        int g_rb = COERCE(raw_to_ev((i << div) + black) + 11, 0, 10) * 255 / 10;
+        int g_g  = COERCE(raw_to_ev((i << div) + black) + 10, 0, 10) * 255 / 10;
+        gamma_rb[i] = COERCE(g_rb * g_rb / 255, 0, 255);
+        gamma_g[i]  = COERCE(g_g  * g_g  / 255, 0, 255);
+    }
+
+    int x1 = COERCE(RAW2LV_X(preview_rect_x), 0, vram_lv.width);
+    int x2 = COERCE(RAW2LV_X(preview_rect_x + preview_rect_w), 0, vram_lv.width);
+    if (x2 < x1) return;
+
+    int* lv2rx = malloc(x2 * 4);
+    if (!lv2rx) return;
+    for (int x = x1; x < x2; x++)
+        lv2rx[x] = COERCE(LV2RAW_X(x) & ~1, 0, raw_info.width - 2);
+
+    for (int y = y1; y < y2; y++)
+    {
+        int yr = LV2RAW_Y(y) & ~1;
+
+        if (yr <= preview_rect_y || yr >= preview_rect_y + preview_rect_h || yr + 1 >= raw_info.height)
+        {
+            yuv422_fill_black(&lv32[LV(0,y)/4], vram_lv.pitch);
+            continue;
+        }
+
+        yuv422_fill_black(&lv32[LV(0,y)/4], LV(x1,y) - LV(0,y)/4*4);
+        yuv422_fill_black(&lv32[LV(x2,y)/4], LV(0,1) - LV(x2,0)/4*4);
+
+        /* half-res horizontally, one RGGB cell per UYVY pair */
+        for (int x = x1; x < x2; x += 2)
+        {
+            int xr = lv2rx[x];
+            int r  = raw_get_pixel_nbit(raw, pitch, bpp, xr,     yr);
+            int g1 = raw_get_pixel_nbit(raw, pitch, bpp, xr + 1, yr);
+            int g2 = raw_get_pixel_nbit(raw, pitch, bpp, xr,     yr + 1);
+            int b  = raw_get_pixel_nbit(raw, pitch, bpp, xr + 1, yr + 1);
+
+            r = gamma_rb[COERCE(r - black, 0, white-black) >> div];
+            int g = gamma_g[COERCE(((g1 + g2) >> 1) - black, 0, white-black) >> div];
+            b = gamma_rb[COERCE(b - black, 0, white-black) >> div];
+
+            lv32[LV(x,y)/4] = rgb2yuv422(r, g, b);
+        }
+    }
+    free(lv2rx);
+}
+
 void FAST raw_preview_fast_ex(void* raw_buffer, void* lv_buffer, int y1, int y2, int quality)
 {
-    if (raw_info.bits_per_pixel != 14)
+    const int bpp = raw_info.bits_per_pixel;
+    if (bpp != 14 && bpp != 12 && bpp != 10)
         return;
 
     yuv422_buffer_check();
@@ -2487,6 +2619,12 @@ void FAST raw_preview_fast_ex(void* raw_buffer, void* lv_buffer, int y1, int y2,
 
     if (quality == -1)
         quality = 0;
+
+    if (bpp != 14)
+    {
+        raw_preview_nbit_work(raw_buffer, lv_buffer, y1, y2);
+        return;
+    }
 
     switch (quality)
     {

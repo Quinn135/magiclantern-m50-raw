@@ -118,7 +118,9 @@ SECTIONS
     /* BSS segment to be zeroed */
     . = ALIGN(64);
     _bss_start = .;
-    .bss : { *(.bss) }
+    /* .bss.mmu_tail last: the MMU remap space wants 64k alignment, and placed in the middle
+     * of .bss it pushed the rest of .bss past the next 64k boundary (M50: ~45k lost) */
+    .bss : { *(.bss) *(.bss.mmu_tail) }
     . = ALIGN(64);
     _bss_end = .;
 

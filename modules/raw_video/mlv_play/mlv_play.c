@@ -43,6 +43,7 @@
 #include "../../trace/trace.h"
 #include "../mlv_rec/mlv.h"
 #include "../../file_man/file_man.h"
+#include "crx_m50.h"
 #include "../../lv_rec/lv_rec.h"
 #include "../../raw_twk/raw_twk.h"
 #include "../../silent/lossless.h"
@@ -75,6 +76,30 @@ static int res_y = 0;
 static int frame_count = 0;
 static int frame_size = 0;
 static int bits_per_pixel = 0;
+
+/* M50: Canon CRX lossless MLV (videoClass flag 0x1000), decoded by crx_m50.c */
+#define MLV_VIDEO_CLASS_FLAG_M50_CRX 0x1000
+static int mlv_play_crx = 0;
+static int mlv_play_crx_plain_shift = -1;   /* compact clips: shift to 14-bit, found at the 1st frame */
+static int32_t *mlv_play_crx_work = NULL;   /* decoder line buffers */
+static int mlv_play_crx_work_w = 0;
+#define MLV_VIDEO_CLASS_FLAG_M50_12    0x2000   /* samples = pixel >> 2 */
+#define MLV_VIDEO_CLASS_FLAG_M50_PLAIN 0x4000   /* compact test: 10/12/14-bit samples, detected */
+
+/* 16-bit pixels -> ML's 14-bit layout (MSB-first bit stream in 16-bit words), in place:
+ * output word k is written only after input pixel k was read */
+static void pack14_in_place(uint16_t *px, int n)
+{
+    uint32_t acc = 0;
+    int bits = 0, wi = 0;
+    for (int i = 0; i < n; i++)
+    {
+        acc = (acc << 14) | (px[i] & 0x3FFF);
+        bits += 14;
+        if (bits >= 16) { bits -= 16; px[wi++] = (uint16_t)(acc >> bits); }
+    }
+    if (bits) px[wi] = (uint16_t)(acc << (16 - bits));
+}
 static unsigned int fps1000 = 0; /* used for RAW playback */
 
 static volatile uint32_t mlv_play_render_abort = 0;
@@ -149,6 +174,9 @@ typedef struct
     uint16_t bitDepth;
     uint16_t blackLevel;
     uint16_t whiteLevel;
+    uint8_t aspectX;        /* sensor pixels per raw pixel, from RAWC (0 = unknown) */
+    uint8_t aspectY;
+    int16_t crxErr;         /* M50 CRX decode result for this frame (0 = ok / not CRX) */
 } frame_buf_t;
 
 /* set up two queues - one with empty buffers and one with buffers to render */
@@ -1172,6 +1200,8 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
                 if(file_hdr.fileNum == 0)
                 {
                     memcpy(&main_header, &file_hdr, sizeof(mlv_file_hdr_t));
+                mlv_play_crx = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_CRX) ? 1 : 0;
+                mlv_play_crx_plain_shift = -1;
                 }
                 else
                 {
@@ -1453,9 +1483,28 @@ static void mlv_play_render_frame(frame_buf_t *buffer)
     raw_info.white_level = buffer->whiteLevel;
     raw_set_geometry(buffer->xRes, buffer->yRes, 0, 0, 0, 0);
 
-    /* fixme: read aspect ratio from metadata */
-    raw_force_aspect_ratio(1, 1);
-    
+    /* aspect ratio from the RAWC block (e.g. 3x5 Open Gate on the M50); 1:1 if unknown or absurd */
+    int ax = buffer->aspectX, ay = buffer->aspectY;
+    if (ax < 1 || ay < 1 || ax > 8 || ay > 8) ax = ay = 1;
+    raw_force_aspect_ratio(ax, ay);
+
+    if (buffer->crxErr)
+    {
+        /* undecodable compressed frames would show up as noise; say why instead */
+        clrscr();
+        bmp_printf(FONT(FONT_LARGE, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 200, "Lossless (CRX) clip");
+        if (buffer->crxErr == CRX_M50_ERR_ROUNDED)
+        {
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 250, "Recorded by an older build (rounded bits):");
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 280, "this frame can't be decoded.");
+        }
+        else
+        {
+            bmp_printf(FONT(FONT_MED, COLOR_WHITE, COLOR_BLACK) | FONT_ALIGN_CENTER, 360, 250, "Can't decode this frame (error %d).", buffer->crxErr);
+        }
+        return;
+    }
+
     if(raw_twk_available())
     {
         raw_twk_render_ex(buffer->frameBufferAligned, buffer->xRes, buffer->yRes, buffer->bitDepth, mlv_play_quality, buffer->blackLevel);
@@ -1707,6 +1756,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     mlv_xref_hdr_t *block_xref = NULL;
     mlv_lens_hdr_t lens_block = {0};
     mlv_rawi_hdr_t rawi_block = {0};
+    mlv_rawc_hdr_t rawc_block = {0};
     mlv_wavi_hdr_t wavi_block = {0};
     mlv_rtci_hdr_t rtci_block = {0};
     mlv_file_hdr_t main_header = {0};
@@ -1837,6 +1887,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if(file_hdr.fileNum == 0)
             {
                 memcpy(&main_header, &file_hdr, sizeof(mlv_file_hdr_t));
+                mlv_play_crx = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_CRX) ? 1 : 0;
+                mlv_play_crx_plain_shift = -1;
             }
             else
             {
@@ -1855,6 +1907,18 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             if(FIO_ReadFile(in_file, &lens_block, sizeof(mlv_lens_hdr_t)) != sizeof(mlv_lens_hdr_t))
             {
                 bmp_printf(FONT_MED, 30, 190, "File ends prematurely during LENS");
+                beep();
+                msleep(1000);
+                break;
+            }
+        }
+        else if(!memcmp(buf.blockType, "RAWC", 4))
+        {
+            /* binning / skipping: Open Gate on the M50 is 3x5, so it needs a vertical stretch */
+            uint32_t rawc_size = MIN(sizeof(mlv_rawc_hdr_t), buf.blockSize);
+            if(FIO_ReadFile(in_file, &rawc_block, rawc_size) != (int32_t)rawc_size)
+            {
+                bmp_printf(FONT_MED, 30, 190, "File ends prematurely during RAWC");
                 beep();
                 msleep(1000);
                 break;
@@ -1949,8 +2013,8 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             int32_t read_size = MIN(frame_size, vidf_block.blockSize - (sizeof(mlv_vidf_hdr_t) + vidf_block.frameSpace));
             void *read_buffer = buffer->frameBufferAligned;
             
-            /* when we have LJ92 compressed video, read into a different buffer, decompressor will store it in the other one */
-            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)
+            /* when we have LJ92 (or M50 CRX) compressed video, read into a different buffer, decompressor will store it in the other one */
+            if(main_header.videoClass & (MLV_VIDEO_CLASS_FLAG_LJ92 | MLV_VIDEO_CLASS_FLAG_M50_CRX))
             {
                 /* none allocated yet? do so */
                 if(!mlv_play_decomp_buf)
@@ -2003,6 +2067,9 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
             /* update dimensions */
             buffer->xRes = rawi_block.xRes;
             buffer->yRes = rawi_block.yRes;
+            buffer->crxErr = 0;
+            buffer->aspectX = rawc_block.binning_x + rawc_block.skipping_x;
+            buffer->aspectY = rawc_block.binning_y + rawc_block.skipping_y;
             buffer->bitDepth = rawi_block.raw_info.bits_per_pixel;
             buffer->blackLevel = rawi_block.raw_info.black_level;
             buffer->whiteLevel = rawi_block.raw_info.white_level;
@@ -2031,6 +2098,40 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                 }
             }
             
+            if(main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_CRX)
+            {
+                /* M50 lossless: decode to 16-bit pixels in the frame buffer (sized frameSize * 16/14),
+                 * then pack them to the 14-bit layout the preview expects */
+                int shift = (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_12) ? 2 :
+                            (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_PLAIN) ? 0 : -2;
+                if (mlv_play_crx_work_w < rawi_block.xRes)
+                {
+                    if (mlv_play_crx_work) free(mlv_play_crx_work);
+                    mlv_play_crx_work = malloc(CRX_M50_WORK_WORDS(rawi_block.xRes) * sizeof(int32_t));
+                    mlv_play_crx_work_w = mlv_play_crx_work ? rawi_block.xRes : 0;
+                }
+                uint16_t *px = (uint16_t *) buffer->frameBufferAligned;
+                int r = mlv_play_crx_work
+                    ? crx_m50_decode(mlv_play_decomp_buf, read_size, rawi_block.xRes, rawi_block.yRes, px, shift, mlv_play_crx_work)
+                    : -100;
+                buffer->crxErr = r;
+                if (r == 0 && (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_M50_PLAIN))
+                {
+                    /* compact (test) clips: 10, 12 or 14-bit samples, tell once from the black level */
+                    int n = rawi_block.xRes * rawi_block.yRes;
+                    if (mlv_play_crx_plain_shift < 0)
+                        mlv_play_crx_plain_shift = crx_m50_guess_shift(px, n);
+                    if (mlv_play_crx_plain_shift > 0)
+                        for (int i = 0; i < n; i++)
+                            px[i] = MIN(px[i] << mlv_play_crx_plain_shift, 16383);
+                }
+                if (r == 0)
+                {
+                    pack14_in_place(px, rawi_block.xRes * rawi_block.yRes);
+                    buffer->bitDepth = 14;
+                }
+            }
+
             if((main_header.videoClass & 0x0F) != MLV_VIDEO_CLASS_RAW)
             {
                 bmp_printf(FONT_MED, 20, 300, "(format not supported)");
@@ -2062,7 +2163,7 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
                     snprintf(buffer->messages.topLeft, SCREEN_MSG_LEN, "%02d.%02d.%04d %02d:%02d:%02d", rtci_block.tm_mday, rtci_block.tm_mon + 1, 1900 + rtci_block.tm_year, rtci_block.tm_hour, rtci_block.tm_min, rtci_block.tm_sec);
                 }
                 
-                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)?" LJ92":"");
+                snprintf(buffer->messages.botLeft, SCREEN_MSG_LEN, "%s: %dx%d %dbpp%s", filename, rawi_block.xRes, rawi_block.yRes, rawi_block.raw_info.bits_per_pixel, (main_header.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92)?" LJ92":(mlv_play_crx ? " CRX" : ""));
                 snprintf(buffer->messages.botRight, SCREEN_MSG_LEN, "%d/%d", vidf_block.frameNumber + 1, frame_count);
                 
                 
@@ -2120,6 +2221,13 @@ static void mlv_play_mlv(char *filename, FILE **chunk_files, uint32_t chunk_coun
     free(block_xref);
     
     /* free decompression stuff if needed */
+    if (mlv_play_crx_work)
+    {
+        free(mlv_play_crx_work);
+        mlv_play_crx_work = NULL;
+        mlv_play_crx_work_w = 0;
+    }
+
     if(mlv_play_decomp_buf)
     {
         free(mlv_play_decomp_buf);
@@ -2303,6 +2411,8 @@ static void mlv_play_raw(char *filename, FILE **chunk_files, uint32_t chunk_coun
         
         /* update dimensions */
         buffer->xRes = res_x;
+        buffer->aspectX = buffer->aspectY = 0;   /* .RAW has no RAWC: 1:1 */
+        buffer->crxErr = 0;
         buffer->yRes = res_y;
         buffer->bitDepth = 14;
         buffer->blackLevel = raw_info.black_level;
@@ -2578,6 +2688,7 @@ static void mlv_play_enter_playback()
         frame_buf_t *buffer = malloc(sizeof(frame_buf_t));
         if (buffer)
         {
+            memset(buffer, 0, sizeof(frame_buf_t));
             buffer->frameSize = 0;
             buffer->frameBuffer = NULL;
             

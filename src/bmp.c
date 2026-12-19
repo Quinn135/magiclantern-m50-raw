@@ -106,9 +106,23 @@ static int bmp_idle_flag = 0;
 
 void bmp_draw_to_idle(int value) { bmp_idle_flag = value; }
 
+/* M50 (2026-12-01): while a RAW take runs, any compositor refresh (XimrExe) can collide with
+ * the encoder (ASSERT ImageController.c:905, camera reboots). Recording modules set this for the
+ * whole take: the screen then updates at most once a second, the pace of the recording indicator
+ * that ran through every take before this guard (2026-11-29..30). The 0.5 s HUD that crashed
+ * takes stays off; burst redraws from error paths are merged into the next 1 s update.
+ * (2026-12-01 first version blocked every refresh: the REC indicator vanished.) */
+volatile int bmp_refresh_hold = 0;
+static int bmp_refresh_held_at = 0;
+
+
 #ifdef FEATURE_VRAM_RGBA
 struct MARV *rgb_vram_info = NULL;
 static uint8_t *bmp_vram_indexed = NULL;
+#ifdef CONFIG_VRAM_RGBA_ERASE_TRACKING
+// one bit per pixel: set if ML wrote a visible pixel there on the last refresh
+static uint32_t *ml_drawn_mask = NULL;
+#endif
 // SJE what is an appropriate priority for this task?
 TASK_CREATE( "redraw_task", refresh_yuv_from_rgb_task, 0, 0x1e, 0x1000 );
 #endif
@@ -240,6 +254,35 @@ void refresh_yuv_from_rgb(void)
             rgb_row = rgb_row + BMP_LAYER_WIDTH;
         }
 #else
+#ifdef CONFIG_VRAM_RGBA_ERASE_TRACKING
+        if (ml_drawn_mask != NULL)
+        {
+            // We draw into Canon's own GUI layer, so transparent pixels are
+            // skipped to keep Canon's GUI. But a pixel *we* drew last time
+            // that is now transparent must be cleared, or it stays forever.
+            for (size_t n = 0; n < BMP_VRAM_SIZE; n++)
+            {
+                uint32_t rgb = indexed2rgb(*b++);
+                uint32_t *word = &ml_drawn_mask[n >> 5];
+                uint32_t bit = 1u << (n & 31);
+                if (rgb == 0)
+                {
+                    if (*word & bit)
+                    {
+                        *rgb_data = 0;
+                        *word &= ~bit;
+                    }
+                }
+                else
+                {
+                    *rgb_data = rgb;
+                    *word |= bit;
+                }
+                rgb_data++;
+            }
+        }
+        else
+#endif
         //SJE FIXME benchmark this loop, it probably wants optimising
         for (size_t n = 0; n < BMP_VRAM_SIZE; n++)
         {
@@ -273,6 +316,10 @@ void rgba_buffer_clear()
 {
     if (rgb_vram_info == NULL) return;
     bzero32(rgb_vram_info->bitmap_data, BMP_VRAM_SIZE*4);
+#ifdef CONFIG_VRAM_RGBA_ERASE_TRACKING
+    if (ml_drawn_mask != NULL)
+        bzero32(ml_drawn_mask, BMP_VRAM_SIZE / 8);
+#endif
 }
 
 #if defined(CONFIG_INSTALLER)
@@ -293,7 +340,12 @@ void refresh_yuv_from_rgb_task(void *unused)
     {
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
-            refresh_yuv_from_rgb();
+            int now = get_ms_clock();
+            if (!bmp_refresh_hold || now - bmp_refresh_held_at >= 1000)
+            {
+                bmp_refresh_held_at = now;
+                refresh_yuv_from_rgb();
+            }
         }
         msleep(50); // max 20 fps refresh
     }
@@ -1485,6 +1537,12 @@ static void bmp_init(void* unused)
         memset(bmp_vram_indexed, COLOR_TRANSPARENT_BLACK, BMP_VRAM_SIZE);
     else
         ASSERT(1);
+#ifdef CONFIG_VRAM_RGBA_ERASE_TRACKING
+    // if this fails we just fall back to the old (ghosting) behaviour
+    ml_drawn_mask = malloc(BMP_VRAM_SIZE / 8);
+    if (ml_drawn_mask != NULL)
+        memset(ml_drawn_mask, 0, BMP_VRAM_SIZE / 8);
+#endif
 #endif
 
     _update_vram_params();

@@ -85,8 +85,8 @@ extern uint32_t edmac_read_chan;
  *   u16 samples = pixel << 2 (6.6 ms / 2096x832) --ALGSMGR_StartEncode(type 1 = Id 1 = CtMode 0,
  *   levels 0, bit depth 16)--> cbr(ctx, handle, 0x24) --GetRingList--> [112 B header, 4 planes]
  *   --EDMAC plain copy--> output at 64-byte aligned offsets --> ALGSMGR_FreeEncBuffer.
- * Output frame layout: CRX mdat header (FF01 tile / FF02 plane / FF03 subband, 112 B) padded
- * to 64 B, then each plane (size = FF02 compSize) padded to 64 B. PC: tools/crx/crx_decode.py
+ * Output frame layout: CRX mdat header (FF01 tile / FF02 plane / FF03 subband, 108 B) padded
+ * to 64 B, then each plane (size = FF02 compSize) padded to 64 B. PC decoder: contrib/m50/mlvcrx
  * (nBits 16, cfa 1, then >> 2). ALGSMGR keeps its own output buffers (2 x 44.7 MB, outside the
  * shoot memory: crxmem1), 48 frames at ~22 ms/frame while holding all shoot memory.
  * ROM: ALGSMGR_StartEncode 0xe0795850, GetRingList 0xe0795ca8, FreeEncBuffer 0xe0795d2e,
@@ -183,7 +183,11 @@ static int m50_m2m(void *src, void *dst, struct m50_edmac_info *si, struct m50_e
     static uint32_t unpack14[4] = { 0, 2, 0, 0 };
     static uint32_t pack16cfg[5] = { 1, 1, 2, 0, 0 };
     /* crxd2: {1,1,1,0,0} gives 16-bit samples = pixel >> 2 (12-bit, exact); {1,1,2,0,0} = pixel << 2 */
-    pack16cfg[2] = (lossless_m50_mode == 0) ? 2 : 1;
+    /* cfg[2] is the pack unit's output depth (edmac-d8.c: 0/1/2 = 10/12/14-bit). In this 16-bit
+     * container mode, 2 gave pixel << 2 and 1 gave pixel >> 2 (crxd2), so 0 is most likely
+     * pixel >> 4 = 10-bit samples. Mode 2 is that TEST; the decoders (mlvcrx, mlv_play) detect the
+     * sample depth from the black level, so the clip is readable whatever it turns out to be. */
+    pack16cfg[2] = (lossless_m50_mode == 0) ? 2 : (lossless_m50_mode == 1) ? 1 : 0;
     size_arg[0] = (uint32_t) si; size_arg[1] = (uint32_t) di; size_arg[2] = 0;
     addr_arg[0] = UNCACHEABLE(src); addr_arg[1] = UNCACHEABLE(dst);
     while (take_semaphore_now(m50_dma_sem) == 0) ;   /* no wait: run 1 lost ~6 ticks per frame here */
@@ -227,12 +231,16 @@ static int m50_copy_chunk(void *src, void *dst, int size)
  * field 1 (step 2, error <= 1) is still exact: pixel = (v + 1) >> 2, 0 wrong of 1743872, 11 %
  * smaller. Field 2 is NOT exact (ties, 12 % of the pixels off by 1). algsmgrEncInit writes 0 here,
  * so the first frame of a take stays field 0. Skipped unless the block holds our size. */
-/* 1 = exact (default, "14-bit lossless"); 3 = "13-bit compact": step 8 on pixel << 2, pixel error
- * at most 1 in 14-bit units, about 26 % smaller (raw_tests/crxr2). Set by mlv_lite at REC start. */
+/* 2026-11-28: no longer used, m50_compress always sets field 0. The camera does write fields 1-3
+ * into the plane headers, but LibRaw's rounded decoder (and contrib/m50/mlvcrx) loses sync on those
+ * frames after about one line, so no PC tool could read such takes (M28-1837).
+ * Was: 1 = exact (pixel << 2, step 2), 3 = "13-bit compact" (step 8, ~26 % smaller, raw_tests/crxr2). */
 int lossless_m50_round_field = 1;
-/* 0 = 14-bit lossless (pixel << 2, field 1), 1 = 12-bit lossless (pixel >> 2, field 0, exact 12-bit),
- * 2 = 10-bit (pixel >> 2 with field 2: error <= 2 in 12-bit units, like 10-bit rounding). Set at REC start. */
+/* 0 = 14-bit lossless (pixel << 2), 1 = 12-bit lossless (pixel >> 2, exact 12-bit),
+ * 2 = compact TEST (EDMAC pack depth 0, likely 10-bit samples; MLV flag 0x4000). Set at REC start. */
 int lossless_m50_mode = 0;
+/* 1 = also encode in movie mode (TEST, set from the mlv_lite menu) */
+int lossless_m50_allow_movie = 0;
 static int m50_last_w = 0, m50_last_h = 0;
 
 static void m50_set_rounded(int width, int height, int field)
@@ -277,6 +285,12 @@ int lossless_m50_prealloc()
     }
     if (m50_in_raw) m50_in = (void *)(((uintptr_t) m50_in_raw + 63) & ~63);
     return m50_in != 0;
+}
+
+/* 1 = the M50 encoder timed out and is off until it reports back (status banner in mlv_lite) */
+int lossless_m50_stuck()
+{
+    return m50_mode && m50_broken;
 }
 
 int lossless_ready()
@@ -375,6 +389,143 @@ static void m50_ring_stop()
     }
 }
 
+/* Movie-mode lossless, own encoder buffers (TEST, 2026-12-02). Before an encode Canon's ALGSMGR
+ * needs am[0xec] + am[0xf0] >= am[0x398] (buffer items granted by SRM); else it asks SRM and waits
+ * with no timeout (e024bcd0). Photo SRM grants per encode; movie SRM never answers (log: Lv stays 0,
+ * the encode times out). So in movie mode we add buffer items ourselves, the way the ROM does after
+ * a grant: AddEncBuffer(am, lower, size, flag), then (am, upper, size, flag) = one item; two items.
+ * Memory: 4 x 8 MB of shoot memory, taken at the test button (before mlv_lite's slots take it all),
+ * 0x400 aligned, uncached. Never handed back: the items stay in Canon's list, so the memory stays held
+ * and lossless stays off after the take until a restart. flag[] is copied from the photo-mode grant
+ * (am+0x304, index 1), so a photo lossless take must come first in the same boot. */
+#define M50_OWN_N     4
+/* sizes (2026-12-02, CreateEncBuffer e024d1d2 / layout e024d0f2): the first item added goes to the
+ * mode-3 list (3 small partitions, never written by our encodes), the second to mode 0: two halves,
+ * one CRX plane each, after (size - header) / 2. A 2560x1440 plane is 1280x720 16-bit samples,
+ * 1.84 MB even uncompressed, so 2.25 MB halves. 8 MB each (32 MB) left mlv_lite 2 slots: buffer full
+ * at frame 3 (M02-1708). Now 2 + 2 + 4.6 + 4.6 MB. */
+/* 2026-12-02 later: one frame's output is always held (see m50_held_h), so a half holds 2 frames:
+ * 3 MB halves (2 x ~0.75 MB typical at 2560x1440). 2 + 2 + 6 + 6 = 16 MB. */
+static const uint32_t m50_own_size[M50_OWN_N] = { 0x200000, 0x200000, 0x600000, 0x600000 };
+/* Why the take stopped (ROM, 2026-12-02): the free handler (e024b660) gives every idle item back
+ * when no encode waits: FreeEncBufferResource e024af86 removes them (e024ff54), sends the addresses
+ * to SRM (e05719ca) and waits for SRM with no timeout. Movie SRM never answers -> encoder task
+ * blocked after frame 0; photo SRM answers -> items gone, our memory reported to SRM. It only does
+ * this when ALL items are idle (count < levels at e024b01a -> nothing sent). So with own buffers the
+ * previous frame's handle is freed only after the next frame is encoded: always one busy item. The
+ * last handle of a take stays held (ring space) until a restart. */
+static uint32_t m50_held_h = 0;
+static struct memSuite *m50_own_raw[M50_OWN_N];
+static uint32_t m50_own[M50_OWN_N];
+static int m50_own_added = 0;
+static int (*M50_AddEncBuffer)(uint32_t am, uint32_t addr, uint32_t size, uint32_t flag) = (void *) 0xe024aea7;
+
+int lossless_m50_movie_prepare()
+{
+    if (m50_own[0]) return 1;
+    for (int i = 0; i < M50_OWN_N; i++)
+    {
+        m50_own_raw[i] = shoot_malloc_suite_contig(m50_own_size[i] + 0x400);
+        if (!m50_own_raw[i])
+        {
+            for (int j = 0; j < i; j++) { shoot_free_suite(m50_own_raw[j]); m50_own_raw[j] = 0; m50_own[j] = 0; }
+            printf("CRX movie: no shoot memory for own encoder buffer %d\n", i);
+            return 0;
+        }
+        void *a = GetMemoryAddressOfMemoryChunk(GetFirstChunkFromSuite(m50_own_raw[i]));
+        m50_own[i] = ((uint32_t) UNCACHEABLE(a) + 0x3ff) & ~0x3ff;
+    }
+    printf("CRX movie: own encoder buffers %x %x %x %x (%d KB in all)\n", m50_own[0], m50_own[1], m50_own[2], m50_own[3],
+           (m50_own_size[0] + m50_own_size[1] + m50_own_size[2] + m50_own_size[3]) >> 10);
+    return 1;
+}
+
+/* Canon's memory manager grants no encoder buffers in movie mode, nor with Canon's 4K readout
+ * forced into photo LV (rawdump test 3 / T8: warm encode timed out, 2026-12-02): own buffers there */
+static int m50_need_own()
+{
+    return is_movie_mode() || raw_info.height == 2202;
+}
+
+/* per-frame trace for the first frames with own buffers, written straight to the card (a freeze
+ * after frame 0 lost everything buffered in CONSOLE.LOG, 2026-12-02) */
+static int m50_trace_n = 0;
+static void m50_trace(const char *tag, uint32_t am, int a, int b)
+{
+    if (m50_trace_n > 40 || !m50_ptr_ok(am)) return;
+    m50_trace_n++;
+    char buf[160];
+    int len = snprintf(buf, sizeof(buf), "%d ms %s %x %x | ec %d f0 %d 100 %x 150 %x 398 %d\n", get_ms_clock(), tag, a, b,
+                       MEM(am + 0xec), MEM(am + 0xf0), MEM(am + 0x100), MEM(am + 0x150), MEM(am + 0x398));
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/CRXDBG.TXT");
+    if (f) { FIO_WriteFile(f, buf, len); FIO_CloseFile(f); }
+}
+
+static int m50_movie_buffers(uint32_t am)
+{
+    uint32_t ec = MEM(am + 0xec), f0 = MEM(am + 0xf0), need = MEM(am + 0x398), cnt = MEM(am + 0x394);
+    if (ec + f0 && ec + f0 >= need) return 1;
+    if (m50_own_added)
+    {
+        /* 2026-12-02 (T8 take M02-1705): after an encode Canon takes the items back (levels 1+1 ->
+         * 0+0 before frame 2, like photo mode's per-frame grants). Add them again (TEST: Canon may
+         * hand these addresses to its memory manager on the way out) */
+        static int readds = 0;
+        if (++readds > 100000) return 0;
+        uint32_t flag = MEM(am + 0x308) ? MEM(am + 0x308) : 1;
+        int r[4];
+        for (int i = 0; i < 4; i++) r[i] = M50_AddEncBuffer(am, m50_own[i], m50_own_size[i], flag);
+        m50_trace("readd", am, (r[0] << 24) | (r[1] << 16) | (r[2] << 8) | r[3], readds);
+        if (readds <= 3) printf("CRX movie: levels %d+%d < %d, added again (%d %d %d %d) -> %d+%d\n",
+                                ec, f0, need, r[0], r[1], r[2], r[3], MEM(am + 0xec), MEM(am + 0xf0));
+        return MEM(am + 0xec) + MEM(am + 0xf0) >= 2;
+    }
+    if (!m50_own[0]) { printf("CRX movie: no own buffers (press test 2 again)\n"); return 0; }
+    if (need > 2) { printf("CRX movie: encoder wants %d buffer items, not 2\n", need); return 0; }
+    if (MEM(am + 0x150)) { printf("CRX movie: encoder prohibited (am+0x150 %x)\n", MEM(am + 0x150)); return 0; }
+    uint32_t flag = cnt >= 2 ? MEM(am + 0x304 + 4) : 1;    /* photo grants: flags 0 1, index 1 used */
+    printf("CRX movie: levels %d+%d, need %d: adding own buffers, flag %x (photo flags %x %x, size %x)\n",
+           ec, f0, need, flag, MEM(am + 0x304), MEM(am + 0x308), MEM(am + 0x274));
+    m50_own_added = 1;
+    for (int k = 0; k < 2; k++)
+    {
+        int r1 = M50_AddEncBuffer(am, m50_own[2 * k], m50_own_size[2 * k], flag);
+        int r2 = M50_AddEncBuffer(am, m50_own[2 * k + 1], m50_own_size[2 * k + 1], flag);
+        printf("CRX movie: item %d: AddEncBuffer %d %d, levels now %d+%d\n", k, r1, r2, MEM(am + 0xec), MEM(am + 0xf0));
+        m50_trace("add", am, r1, r2);
+    }
+    return MEM(am + 0xec) + MEM(am + 0xf0) >= need;
+}
+
+/* First frames of a take are slow in the own-buffer modes (2026-12-02: EDMAC crop/16-bit copy
+ * 47-59 ms per 2240x1260 frame in the first take after boot, 12-14 ms at the start of later takes,
+ * then 3 ms): looks like a clock ramp after PwrMngEnableSubChip. Warm-up: scratch EDMAC copies
+ * inside our input buffer for up to 300 ms right after the engines are on, logged to CRXDBG.TXT. */
+static int m50_ratio_call = 0;      /* 1 while mlv_lite's idle ratio check starts the backend */
+static void m50_warmup()
+{
+    static struct m50_edmac_info si, di;
+    if (!m50_in || m50_in_cap < (6 << 20)) return;
+    char buf[400];
+    int len = snprintf(buf, sizeof(buf), "%d ms warm-up copies (us):", get_ms_clock());
+    int t_end = get_ms_clock() + 300, n = 0, best = 1 << 30;
+    while (get_ms_clock() < t_end && n < 60)
+    {
+        memset(&si, 0, sizeof(si)); memset(&di, 0, sizeof(di));
+        si.xb = di.xb = 4096; si.yb = di.yb = 512 - 1;         /* 2 MB */
+        uint32_t t0 = get_us_clock();
+        if (m50_m2m(m50_in, (uint8_t *) m50_in + (3 << 20), &si, &di, 0)) break;
+        int us = get_us_clock() - t0;
+        if (us < best) best = us;
+        if (n < 40 && len < (int) sizeof(buf) - 12) len += snprintf(buf + len, sizeof(buf) - len, " %d", us);
+        n++;
+        if (n >= 8 && us < best * 3 / 2 && us < 3000) break;   /* settled */
+    }
+    len += snprintf(buf + len, sizeof(buf) - len, " (%d copies)\n", n);
+    FILE *f = FIO_CreateFileOrAppend("ML/LOGS/CRXDBG.TXT");
+    if (f) { FIO_WriteFile(f, buf, len); FIO_CloseFile(f); }
+}
+
 /* recording start/stop (mlv_lite compress_task INT_MAX / INT_MIN) */
 void lossless_rec_start()
 {
@@ -398,6 +549,7 @@ void lossless_rec_start()
     m50_saved_pack[0] = MEM(M50_PACK_RD61 + 0x24); m50_saved_pack[1] = MEM(M50_PORT_RD61 + 0xD0);
     m50_saved_pack[2] = MEM(M50_PACK_WR24 + 0x24); m50_saved_pack[3] = MEM(M50_PORT_WR24 + 0xD0);
     m50_lock = lock;
+    if (m50_need_own() && !m50_ratio_call) m50_warmup();
     m50_ring_start();
     /* set up encoder Id 1 again with our size at the first frame (EncInit runs when the flag is 0) */
     if (m50_ptr_ok(am)) ((volatile uint32_t *) (am + 0x108))[M50_ENC_ID] = 0;
@@ -415,6 +567,8 @@ void lossless_rec_stop()
     M50_DeleteResLockEntry(m50_lock);
     m50_lock = 0;
     printf("CRX rec stop\n");
+    /* own buffer items (movie / 4K photo) stay in Canon's list and their memory stays held until a
+     * restart; mlv_lite's idle ratio check comes through here too, so nothing else happens here */
     m50_ring_stop();
     m50_extra_in_use = 0;
     /* Canon re-initializes Id 1 with its own size at its next photo */
@@ -456,7 +610,7 @@ static int m50_warm_encode(int width, int height)
 int lossless_m50_extra_regions(int width, int height, uint32_t *addr, int *size)
 {
     m50_extra_in_use = 0;
-    if (!m50_mode || m50_broken || !m50_in || is_movie_mode()) return 0;
+    if (!m50_mode || m50_broken || !m50_in || m50_need_own()) return 0;
     if ((width & 7) || (height & 1) || width < 64 || height < 64 || width > M50_ONE_TILE_W || width * height * 2 > m50_in_cap) return 0;
     uint32_t am = *(volatile uint32_t *) 0x5a20;
     if (!m50_ptr_ok(am)) return 0;
@@ -478,15 +632,38 @@ int lossless_m50_extra_regions(int width, int height, uint32_t *addr, int *size)
 static int m50_compress(struct memSuite *dst_suite, void *src, int src_width, int src_x, int src_y, int width, int height)
 {
     static struct m50_edmac_info si, di;
+    if (m50_broken && m50_enc_late && m50_enc_done)
+    {
+        /* the late cbr arrived since: same recovery as lossless_rec_start, but per frame */
+        m50_broken = 0;
+        m50_enc_late = 0;
+        printf("CRX: encoder finished late, enabled again (at a frame)\n");
+    }
     if (!m50_mode || m50_broken || !m50_in) return -10;
-    if (is_movie_mode()) return -21;     /* movie mode: not supported yet, and must not break the encoder */
+    /* movie mode: Canon's H.264 path may share the engine, so only as an opt-in test (mlv_lite menu) */
+    if (is_movie_mode() && !lossless_m50_allow_movie) return -21;
     int started_here = 0;
-    if (!m50_lock) { lossless_rec_start(); started_here = 1; }
+    if (!m50_lock) { m50_ratio_call = 1; lossless_rec_start(); m50_ratio_call = 0; started_here = 1; }
     if (!m50_lock) return -11;
     int ret = -12;
     if ((width & 7) || (src_x & 7) || (height & 1) || width < 64 || height < 64 || width * height * 2 > m50_in_cap)
         goto out;
     if (width > M50_ONE_TILE_W) { ret = -22; goto out; }   /* 2 CRX tiles: not supported yet */
+
+    /* ALGSMGR gets its output buffers at the first encode after boot; photo LV does this from
+     * lossless_m50_extra_regions(), movie mode never got there (0 frames, 2026-11-28 log) */
+    {
+        uint32_t am = *(volatile uint32_t *) 0x5a20;
+        if (m50_ptr_ok(am) && m50_need_own())
+        {
+            if (!m50_movie_buffers(am)) { ret = -24; goto out; }
+        }
+        else if (m50_ptr_ok(am) && *(volatile uint32_t *) (am + 0x394) == 0)
+        {
+            if (!m50_warm_encode(width, height)) { ret = -23; goto out; }
+            ((volatile uint32_t *) (am + 0x108))[M50_ENC_ID] = 0;
+        }
+    }
 
     uint8_t *out = GetMemoryAddressOfMemoryChunk(GetFirstChunkFromSuite(dst_suite));
     int out_max = GetSizeOfMemoryChunk(GetFirstChunkFromSuite(dst_suite)) - 128;   /* suite = slot size from out_ptr */
@@ -503,18 +680,27 @@ static int m50_compress(struct memSuite *dst_suite, void *src, int src_width, in
     uint32_t t1 = get_us_clock();
 
     /* 2. encode */
-    m50_set_rounded(width, height, lossless_m50_mode == 1 ? 0 : lossless_m50_mode == 2 ? 2 : (lossless_m50_round_field == 3) ? 3 : 1);
+    /* rounded bits off (field 0, what Canon itself uses): fields 1-3 produce streams that LibRaw's
+     * rounded decoder loses sync on after a few lines (contrib/m50/mlvcrx), so those takes could
+     * not be converted. Field 0 costs ~11 % size but decodes bit-exact. */
+    m50_set_rounded(width, height, 0);
     m50_last_w = width; m50_last_h = height;
     uint32_t entry[8] = { M50_ENC_TYPE, width, height, 0, 0, 16, (uint32_t) UNCACHEABLE(m50_in), width };
     while (take_semaphore_now(m50_enc_sem) == 0) ;
     m50_enc_done = 0; m50_enc_handle = 0; m50_enc_late = 0;
+    uint32_t am_t = (m50_own_added && m50_need_own()) ? *(volatile uint32_t *) 0x5a20 : 0;
+    if (am_t) m50_trace("start", am_t, m50_ring_frames, width);
     if (M50_StartEncode(entry, 1, m50_enc_cbr, (void *) 0x4d353043) & 1) { ret = -14; goto out; }
     take_semaphore(m50_enc_sem, 500);
+    if (am_t) m50_trace("done", am_t, m50_enc_done, m50_enc_handle);
     uint32_t t2 = get_us_clock();
     if (!m50_enc_done)
     {
         m50_enc_late = 1;               /* the late cbr frees Canon's buffer */
         m50_broken = 1;                 /* the encoder may still read m50_in: stop using it */
+        /* logged here too: at the end of a take mlv_lite is idle and does not print the error
+         * (2026-11-29: the next take failed with -10 and nothing in the log said why) */
+        printf("CRX: encode timeout (%dx%d), encoder off until it reports back\n", width, height);
         ret = -15; goto out;
     }
     uint32_t h = m50_enc_handle;
@@ -557,7 +743,14 @@ static int m50_compress(struct memSuite *dst_suite, void *src, int src_width, in
     }
     m50_ring_frames++;
     if (!m50_ring_ok && m50_ring_frames == 1) m50_ring_sample();   /* once: it prints */
-    M50_FreeEncBuffer(h, 0, 0);
+    if (am_t)
+    {
+        uint32_t prev = m50_held_h;
+        m50_held_h = h;
+        if (prev) M50_FreeEncBuffer(prev, 0, 0);
+        m50_trace("freed", am_t, ret, prev);
+    }
+    else M50_FreeEncBuffer(h, 0, 0);
     uint32_t t3 = get_us_clock();
     lossless_m50_last_us[0] = t1 - t0; lossless_m50_last_us[1] = t2 - t1;
     lossless_m50_last_us[2] = t3 - t2;

@@ -183,7 +183,11 @@ static CONFIG_INT( "global.draw",   global_draw, 3 );
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
+#ifdef CONFIG_M50
+static CONFIG_INT( "zebra.draw",    zebra_draw, 0 );   /* new on this port: opt in */
+#else
 static CONFIG_INT( "zebra.draw",    zebra_draw, 1 );
+#endif
 #ifdef FEATURE_ZEBRA_FAST
 static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   2 );// luma/rgb/lumafast
 #else
@@ -362,7 +366,11 @@ static CONFIG_INT( "clear.preview.delay", clearscreen_delay, 1000); // ms
 //~ #define clearscreen (clearscreen_enabled ? clearscreen_mode+1 : 0)
 
 static CONFIG_INT( "spotmeter.size",        spotmeter_size, 5 );
+#ifdef CONFIG_M50
+static CONFIG_INT( "spotmeter.draw",        spotmeter_draw, 0 );   /* new on this port: opt in */
+#else
 static CONFIG_INT( "spotmeter.draw",        spotmeter_draw, 1 );
+#endif
 static CONFIG_INT( "spotmeter.formula",     spotmeter_formula, 0 ); // 0 percent, 1 IRE AJ, 2 IRE Piers
 static CONFIG_INT( "spotmeter.position",        spotmeter_position, 1 ); // fixed / attached to AF frame
 
@@ -406,6 +414,10 @@ PROP_HANDLER(PROP_LCD_POSITION)
 /* from powersave.c */
 extern int idle_globaldraw_disable;
 
+#ifdef CONFIG_M50
+int global_draw_block_mask = 0;   /* low byte: what blocks LV overlays; bits 8+: Canon overlays mode */
+#endif
+
 int get_global_draw() // menu setting, or off if 
 {
 #ifdef FEATURE_GLOBAL_DRAW
@@ -436,6 +448,29 @@ int get_global_draw() // menu setting, or off if
     
     if (lv && ZEBRAS_IN_LIVEVIEW)
     {
+        #ifdef CONFIG_M50
+        /* M50 bring-up: nothing ML draws showed in LV (2026-11-29). Log which condition blocks,
+         * once per change, and keep it for the Global Draw menu line. */
+        {
+            extern int global_draw_block_mask;
+            #ifdef LV_OVERLAYS_MODE
+            uint32_t om = LV_OVERLAYS_MODE;
+            #else
+            uint32_t om = 0;
+            #endif
+            int m = (lv_disp_mode != 0) | (idle_globaldraw_disable ? 2 : 0) | (!bmp_is_on() ? 4 : 0) |
+                    (!DISPLAY_IS_ON ? 8 : 0) | (RECORDING_H264_STARTING ? 16 : 0) | (LV_PAUSED ? 32 : 0) |
+                    (!job_state_ready_to_take_pic() ? 64 : 0);
+            static int last_m = -1;
+            static uint32_t last_om = 0xffffffff;
+            if (m != last_m || om != last_om)
+            {
+                printf("GlobalDraw LV: block %x (1 dispmode 2 idle 4 bmp 8 display 16 h264 32 paused 64 job), overlays mode %x\n", m, om);
+                last_m = m; last_om = om;
+            }
+            global_draw_block_mask = m | (om << 8);
+        }
+        #endif
         return 
             lv_disp_mode == 0 &&
             !idle_globaldraw_disable && 
@@ -552,6 +587,8 @@ hist_build()
     {
         vectorscope_start();
     }
+    #else
+    const int vectorscope_draw = 0;     /* histogram without the vectorscope (M50) */
     #endif
     
     #ifdef FEATURE_RAW_HISTOGRAM
@@ -2056,6 +2093,18 @@ static MENU_UPDATE_FUNC(global_draw_display)
     #endif
     if (lv && lv_disp_mode && ZEBRAS_IN_LIVEVIEW)
         MENU_SET_WARNING(MENU_WARN_NOT_WORKING, "Press " INFO_BTN_NAME " (outside ML menu) to turn Canon displays off.");
+    #ifdef CONFIG_M50
+    {
+        extern int global_draw_block_mask;
+        int m = global_draw_block_mask & 0xff;
+        if (lv && global_draw && m)
+            MENU_SET_RINFO("blocked %x: %s%s%s%s%s%s%s (mode %x)", m,
+                (m & 1) ? "dispmode " : "", (m & 2) ? "idle " : "", (m & 4) ? "bmp " : "", (m & 8) ? "display " : "",
+                (m & 16) ? "h264 " : "", (m & 32) ? "paused " : "", (m & 64) ? "job " : "", global_draw_block_mask >> 8);
+        else if (lv && global_draw)
+            MENU_SET_RINFO("drawing OK (mode %x)", global_draw_block_mask >> 8);
+    }
+    #endif
     if (global_draw && lv && !ZEBRAS_IN_LIVEVIEW)
     {
         MENU_SET_ENABLED(0);

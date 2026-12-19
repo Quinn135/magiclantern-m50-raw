@@ -1,5 +1,10 @@
 #define FEATURE_VRAM_RGBA
 
+// ML shares Canon's GUI RGBA layer (no XCM, so no dedicated layer).
+// Remember which pixels ML drew so erasing them actually clears them;
+// otherwise animated / redrawn ML UI leaves ghost copies on screen.
+#define CONFIG_VRAM_RGBA_ERASE_TRACKING
+
 // Don't Click Me menu looks to be intended as a place
 // for devs to put custom code in debug.c run_test(),
 // and allowing triggering from a menu context.
@@ -22,6 +27,18 @@
 // enable global draw
 #define FEATURE_GLOBAL_DRAW
 #define FEATURE_CROPMARKS
+
+// exposure tools for RAW: histogram / spotmeter from the LV raw buffer (CONFIG_RAW_LIVEVIEW),
+// zebras from the LV YUV buffer. Not yet tried on the camera: on M50 they default to OFF
+// (histogram.c, zebra.c), enable them in the Overlay menu.
+#define FEATURE_HISTOGRAM
+#define FEATURE_RAW_HISTOGRAM
+#define FEATURE_SPOTMETER
+#define FEATURE_RAW_SPOTMETER
+#define FEATURE_ZEBRA
+#define FEATURE_RAW_ZEBRAS       // zebras from the LV raw buffer: true sensor clipping ("RAW RGB")
+#define FEATURE_FOCUS_PEAK       // default OFF already
+#define FEATURE_WAVEFORM         // default OFF on 3:2 screens
 
 // LiveView RAW via Canon's LV raw struct (LV_RAW_STRUCT_ADDR in consts.h), see DEV_PLAN.md
 #define CONFIG_RAW_LIVEVIEW
